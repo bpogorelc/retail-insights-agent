@@ -1,0 +1,22 @@
+# Access table: which brands each user may analyse.
+# Brand is the only access dimension. "*" means all brands (executives).
+# The SQL firewall injects a brand filter into every query a user runs.
+#
+# In production this mapping comes from the identity provider (group
+# membership) joined with an access table, not from a file.
+
+users:
+  ceo:
+    display_name: Chief Executive
+    role: executive
+    brands: ["*"]
+
+  denim_mgr:
+    display_name: Denim Brand Manager
+    role: brand_manager
+    brands: ["Levi's", "Calvin Klein"]
+
+  outdoor_mgr:
+    display_name: Outdoor Brand Manager
+    role: brand_manager
+    brands: ["Columbia", "Carhartt"]

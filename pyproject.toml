@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "retail-insights-agent"
+version = "0.1.0"
+description = "Conversational data-analysis agent for retail executives (BigQuery + Gemini + LangGraph)"
+requires-python = ">=3.11"
+readme = "README.md"
+
+[project.scripts]
+retail-agent = "retail_agent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -1,0 +1,201 @@
+"""Configuration loading.
+
+Three sources, in increasing priority:
+  1. config/settings.yaml   - checked-in defaults
+  2. .env                   - local secrets (API key, GCP project)
+  3. AGENT_* env variables  - per-run overrides
+
+Persona and user scopes are *not* cached here: they are read fresh on every
+turn (see `load_persona` / `load_users`) so they can be edited live.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+import yaml
+from dotenv import load_dotenv
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _read_yaml(path: Path) -> dict[str, Any]:
+    with path.open(encoding="utf-8") as fh:
+        return yaml.safe_load(fh) or {}
+
+
+def _env(name: str, default: Any) -> Any:
+    """Read AGENT_<NAME> from the environment, cast to the default's type."""
+    raw = os.getenv(f"AGENT_{name.upper()}")
+    if raw is None:
+        return default
+    if isinstance(default, bool):
+        return raw.lower() in {"1", "true", "yes"}
+    if isinstance(default, int):
+        return int(raw)
+    if isinstance(default, float):
+        return float(raw)
+    return raw
+
+
+@dataclass(frozen=True)
+class LLMSettings:
+    primary_model: str
+    fallback_model: str
+    temperature: float
+    request_timeout_s: int
+    max_retries: int
+    max_tokens_per_turn: int
+
+
+@dataclass(frozen=True)
+class BigQuerySettings:
+    dataset: str
+    allowed_tables: tuple[str, ...]
+    max_bytes_billed: int
+    max_result_rows: int
+    query_timeout_s: int
+
+
+@dataclass(frozen=True)
+class Settings:
+    google_api_key: str | None
+    gcp_project_id: str | None
+    log_level: str
+    llm: LLMSettings
+    bigquery: BigQuerySettings
+    max_sql_attempts: int
+    pii_columns: frozenset[str]
+    aggregate_only_columns: frozenset[str]
+    min_group_size: int
+    max_cost_usd_per_question: float
+    state_dir: Path
+    persona_file: Path
+    users_file: Path
+    golden_trios_dir: Path
+    raw: dict[str, Any] = field(repr=False, default_factory=dict)
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    load_dotenv(PROJECT_ROOT / ".env")
+    cfg = _read_yaml(PROJECT_ROOT / "config" / "settings.yaml")
+
+    llm = cfg["llm"]
+    bq = cfg["bigquery"]
+    paths = cfg["paths"]
+
+    def p(key: str) -> Path:
+        return (PROJECT_ROOT / paths[key]).resolve()
+
+    return Settings(
+        google_api_key=os.getenv("GOOGLE_API_KEY") or None,
+        gcp_project_id=os.getenv("GCP_PROJECT_ID") or None,
+        log_level=_env("log_level", "INFO"),
+        llm=LLMSettings(
+            primary_model=_env("primary_model", llm["primary_model"]),
+            fallback_model=_env("fallback_model", llm["fallback_model"]),
+            temperature=float(llm["temperature"]),
+            request_timeout_s=int(llm["request_timeout_s"]),
+            max_retries=int(llm["max_retries"]),
+            max_tokens_per_turn=_env("max_tokens_per_turn", int(llm["max_tokens_per_turn"])),
+        ),
+        bigquery=BigQuerySettings(
+            dataset=bq["dataset"],
+            allowed_tables=tuple(t.lower() for t in bq["allowed_tables"]),
+            max_bytes_billed=_env("max_bytes_billed", int(bq["max_bytes_billed"])),
+            max_result_rows=int(bq["max_result_rows"]),
+            query_timeout_s=int(bq["query_timeout_s"]),
+        ),
+        max_sql_attempts=int(cfg["agent"]["max_sql_attempts"]),
+        pii_columns=frozenset(c.lower() for c in cfg["safety"]["pii_columns"]),
+        aggregate_only_columns=frozenset(c.lower() for c in cfg["safety"]["aggregate_only_columns"]),
+        min_group_size=_env("min_group_size", int(cfg["safety"]["min_group_size"])),
+        max_cost_usd_per_question=_env(
+            "max_cost_usd_per_question", float(cfg["budget"]["max_cost_usd_per_question"])
+        ),
+        state_dir=p("state_dir"),
+        persona_file=p("persona_file"),
+        users_file=p("users_file"),
+        golden_trios_dir=p("golden_trios_dir"),
+        raw=cfg,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Live-editable configuration (read on every turn, never cached)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Persona:
+    version: int
+    tone: str
+    report_style: str
+    extra_instructions: str
+
+    def as_prompt(self) -> str:
+        return (
+            f"Tone: {self.tone.strip()}\n"
+            f"Report style: {self.report_style.strip()}\n"
+            f"Additional guidance: {self.extra_instructions.strip()}"
+        )
+
+
+DEFAULT_PERSONA = Persona(
+    version=0,
+    tone="Clear, neutral and concise.",
+    report_style="Summary first, then findings, then action items.",
+    extra_instructions="",
+)
+
+
+def load_persona(settings: Settings | None = None) -> Persona:
+    """Read the persona file. Falls back to a safe default if it is broken,
+    so a bad edit by a non-developer can never take the agent down."""
+    settings = settings or get_settings()
+    try:
+        data = _read_yaml(settings.persona_file)
+        return Persona(
+            version=int(data.get("version", 0)),
+            tone=str(data.get("tone", DEFAULT_PERSONA.tone)),
+            report_style=str(data.get("report_style", DEFAULT_PERSONA.report_style)),
+            extra_instructions=str(data.get("extra_instructions", "")),
+        )
+    except Exception:  # noqa: BLE001 - any parse problem -> default persona
+        return DEFAULT_PERSONA
+
+
+@dataclass(frozen=True)
+class User:
+    """A user and the brands they may analyse. Brand is the only access
+    dimension; ("*",) means unrestricted."""
+
+    user_id: str
+    display_name: str
+    role: str
+    brands: tuple[str, ...]
+
+    @property
+    def unrestricted(self) -> bool:
+        return "*" in self.brands
+
+
+def load_users(settings: Settings | None = None) -> dict[str, User]:
+    """Read the access table. A user with no brands listed gets *no* access
+    (fail closed), never full access."""
+    settings = settings or get_settings()
+    data = _read_yaml(settings.users_file).get("users", {})
+    return {
+        uid: User(
+            user_id=uid,
+            display_name=u.get("display_name", uid),
+            role=u.get("role", "user"),
+            brands=tuple(str(b) for b in (u.get("brands") or [])),
+        )
+        for uid, u in data.items()
+    }

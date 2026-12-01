@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Secrets / local env
+.env
+*.json.key
+service-account*.json
+
+# Runtime state (reports DB, traces, memory)
+var/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

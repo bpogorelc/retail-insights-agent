@@ -1,0 +1,55 @@
+# Runtime settings. Environment variables prefixed with AGENT_ override these
+# (e.g. AGENT_PRIMARY_MODEL). Secrets never live here - see .env.example.
+
+llm:
+  primary_model: gemini-2.5-flash
+  fallback_model: gemini-2.5-flash-lite
+  temperature: 0.1
+  request_timeout_s: 60
+  max_retries: 3              # transient API errors (429/5xx) per call
+  max_tokens_per_turn: 60000  # hard budget across all LLM calls of one user turn
+
+bigquery:
+  dataset: bigquery-public-data.thelook_ecommerce
+  allowed_tables: [orders, order_items, products, users]
+  max_bytes_billed: 2000000000   # 2 GB per query - BigQuery rejects anything larger
+  max_result_rows: 500
+  query_timeout_s: 60
+
+agent:
+  max_sql_attempts: 3   # first try + 2 self-corrections
+
+safety:
+  # Columns that must never be selected or shown. Lower-case, "table.column".
+  pii_columns:
+    - users.first_name
+    - users.last_name
+    - users.email
+    - users.street_address
+    - users.postal_code
+    - users.latitude
+    - users.longitude
+    - users.user_geom
+  # Demographic columns that may appear only in aggregated results
+  # (GROUP BY them, never alongside an individual id).
+  aggregate_only_columns:
+    - users.city
+    - users.state
+    - users.country
+    - users.age
+    - users.gender
+    - users.traffic_source
+  # Aggregated groups with fewer distinct customers than this are
+  # suppressed before results reach the LLM (k-anonymity style).
+  min_group_size: 5
+
+budget:
+  # Per-question ceiling across all LLM + BigQuery calls. Design-level
+  # requirement; the prototype enforces llm.max_tokens_per_turn instead.
+  max_cost_usd_per_question: 1.00
+
+paths:
+  state_dir: var          # reports DB, traces, user memory
+  persona_file: config/persona.yaml
+  users_file: config/users.yaml
+  golden_trios_dir: data/golden_trios
