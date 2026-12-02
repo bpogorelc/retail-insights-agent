@@ -2,8 +2,33 @@
 # (e.g. AGENT_PRIMARY_MODEL). Secrets never live here - see .env.example.
 
 llm:
-  primary_model: gemini-2.5-flash
-  fallback_model: gemini-2.5-flash-lite
+  # Model roles, chosen around free-tier quotas:
+  #   primary   - every step (routing, SQL, answers). High quota.
+  #   fallback  - used when primary is rate-limited or down. Different
+  #               model, separate quota bucket.
+  #   reasoning - optional upgrade for the final analysis of long reports
+  #               only. Low free-tier quota, so on exhaustion it silently
+  #               degrades to primary for the rest of the day.
+  #   batch     - offline work only (evaluation judge, golden-trio seeding,
+  #               learning-loop jobs). Very high quota but ~1 min per call,
+  #               so never used in the interactive chat path.
+  primary_model: gemini-3.5-flash-lite
+  fallback_model: gemini-3.1-flash-lite
+  reasoning_model: gemini-3.8-flash
+  batch_model: gemma-4-31b-it
+  embedding_model: gemini-embedding-2   # golden-trio retrieval (embeddings cached on disk)
+
+  # Client-side throttling so we stay under provider quotas instead of
+  # hitting 429s. Free-tier values; raise them on a paid key.
+  #   rpm = requests/minute (wait when exceeded)
+  #   rpd = requests/day    (switch model when exceeded - waiting is pointless)
+  rate_limits:
+    gemini-3.5-flash-lite: {rpm: 15, rpd: 500}
+    gemini-3.1-flash-lite: {rpm: 15, rpd: 500}
+    gemini-3.8-flash:      {rpm: 5,  rpd: 20}
+    gemma-4-31b-it:        {rpm: 30, rpd: 14400}
+    gemma-4-26b-a4b-it:    {rpm: 30, rpd: 14400}
+    gemini-embedding-2:    {rpm: 100, rpd: 1000}
   temperature: 0.1
   request_timeout_s: 60
   max_retries: 3              # transient API errors (429/5xx) per call

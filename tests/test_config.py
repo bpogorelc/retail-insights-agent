@@ -8,6 +8,9 @@ def test_settings_load():
     assert "users.email" in s.pii_columns
     assert "users.traffic_source" in s.aggregate_only_columns
     assert s.min_group_size == 5
+    # every configured chat model has a client-side rate limit
+    for m in (s.llm.primary_model, s.llm.fallback_model, s.llm.reasoning_model, s.llm.batch_model):
+        assert {"rpm", "rpd"} <= s.llm.rate_limits[m].keys()
 
 
 def test_users_and_brand_access():

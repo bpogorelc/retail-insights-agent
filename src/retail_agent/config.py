@@ -46,6 +46,10 @@ def _env(name: str, default: Any) -> Any:
 class LLMSettings:
     primary_model: str
     fallback_model: str
+    reasoning_model: str
+    batch_model: str
+    embedding_model: str
+    rate_limits: dict[str, dict[str, int]]
     temperature: float
     request_timeout_s: int
     max_retries: int
@@ -99,6 +103,10 @@ def get_settings() -> Settings:
         llm=LLMSettings(
             primary_model=_env("primary_model", llm["primary_model"]),
             fallback_model=_env("fallback_model", llm["fallback_model"]),
+            reasoning_model=_env("reasoning_model", llm["reasoning_model"]),
+            batch_model=_env("batch_model", llm["batch_model"]),
+            embedding_model=_env("embedding_model", llm["embedding_model"]),
+            rate_limits={m: {k: int(v) for k, v in lim.items()} for m, lim in (llm.get("rate_limits") or {}).items()},
             temperature=float(llm["temperature"]),
             request_timeout_s=int(llm["request_timeout_s"]),
             max_retries=int(llm["max_retries"]),
