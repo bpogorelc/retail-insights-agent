@@ -1,7 +1,7 @@
-# Agent orchestration + LLM
+# Agent orchestration (LangGraph) + model calls (Google Gen AI SDK, used directly)
 langgraph>=1.2,<2
-langchain-core>=1.8,<2
-langchain-google-genai>=4.5,<5
+google-genai>=3.6,<4
+pydantic>=2.10
 
 # Data access
 google-cloud-bigquery>=3.47,<4

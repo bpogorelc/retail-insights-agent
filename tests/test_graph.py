@@ -1,0 +1,181 @@
+"""Offline tests of the agent graph: a scripted fake model and a fake
+warehouse exercise every route (direct reply, success, self-correction,
+give-up, outages) without network access or API costs."""
+
+from __future__ import annotations
+
+import pandas as pd
+import pytest
+from langgraph.checkpoint.memory import MemorySaver
+
+from retail_agent.agent.graph import AgentDeps, build_graph, new_turn_input
+from retail_agent.agent.models import Plan, PlannedQuery, QueryFix, Repair
+from retail_agent.config import get_settings, load_users
+from retail_agent.llm import LLMError, LLMResponse
+from retail_agent.tools.bigquery import QueryError, QueryErrorKind, QueryResult
+
+
+class FakeLLM:
+    """Returns scripted responses in order; an Exception in the script is raised."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.calls = []
+
+    def generate(self, prompt, *, system=None, schema=None, model=None):
+        self.calls.append({"prompt": prompt, "schema": schema, "model": model})
+        item = self.script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        text = item if isinstance(item, str) else item.model_dump_json()
+        return LLMResponse(text=text, parsed=None if isinstance(item, str) else item,
+                           model=model or "fake", input_tokens=10, output_tokens=5, latency_s=0.01)
+
+
+class FakeWarehouse:
+    """Maps SQL substrings to a DataFrame or an exception."""
+
+    def __init__(self, responses):
+        self.responses = responses
+        self.executed = []
+
+    def dry_run(self, sql):
+        return 0
+
+    def execute(self, sql):
+        self.executed.append(sql)
+        for key, val in self.responses.items():
+            if key in sql:
+                if isinstance(val, Exception):
+                    raise val
+                return QueryResult(df=val, bytes_processed=1000, truncated=False)
+        raise AssertionError(f"unexpected SQL: {sql}")
+
+
+REVENUE = pd.DataFrame({"month": ["2026-10", "2026-11"], "revenue": [1000.0, 1200.0]})
+
+
+def make(llm_script, wh_responses):
+    llm, wh = FakeLLM(llm_script), FakeWarehouse(wh_responses)
+    deps = AgentDeps(llm=llm, warehouse=wh, settings=get_settings(), schema_text="(schema)",
+                     users=load_users())
+    return build_graph(deps, checkpointer=MemorySaver()), llm, wh
+
+
+def run(graph, question, thread="t1"):
+    return graph.invoke(new_turn_input("ceo", question), {"configurable": {"thread_id": thread}})
+
+
+def analysis_plan(*sqls):
+    return Plan(intent="analysis", standalone_question="q",
+                queries=[PlannedQuery(purpose=f"p{i}", sql=s) for i, s in enumerate(sqls)])
+
+
+def test_happy_path_two_model_calls():
+    g, llm, wh = make([analysis_plan("SELECT revenue"), "Revenue grew 20%."], {"revenue": REVENUE})
+    out = run(g, "monthly revenue?")
+    assert out["answer"] == "Revenue grew 20%."
+    assert [c["node"] for c in out["llm_calls"]] == ["plan", "answer"]
+    assert out["queries"][0]["status"] == "ok" and out["queries"][0]["row_count"] == 2
+    # results reach the answer prompt
+    assert "1200.0" in llm.calls[1]["prompt"]
+
+
+def test_direct_reply_uses_one_call_and_no_sql():
+    g, llm, wh = make([Plan(intent="out_of_scope", standalone_question="q", reply="I only do retail analysis.")], {})
+    out = run(g, "write me a poem")
+    assert out["answer"] == "I only do retail analysis."
+    assert len(llm.calls) == 1 and wh.executed == []
+
+
+def test_syntax_error_is_self_corrected():
+    bad = QueryError(QueryErrorKind.SYNTAX, "Unrecognized name: revnue")
+    g, llm, wh = make(
+        [analysis_plan("SELECT revnue"), Repair(fixes=[QueryFix(index=0, sql="SELECT revenue")]), "Fixed answer."],
+        {"revnue": bad, "revenue": REVENUE},
+    )
+    out = run(g, "monthly revenue?")
+    q = out["queries"][0]
+    assert q["status"] == "ok" and q["attempts"] == 2
+    assert out["answer"] == "Fixed answer."
+    assert [c["node"] for c in out["llm_calls"]] == ["plan", "repair", "answer"]
+
+
+def test_repair_is_bounded_then_gives_up_gracefully():
+    bad = QueryError(QueryErrorKind.SYNTAX, "boom")
+    max_rounds = get_settings().max_sql_attempts - 1
+    script = [analysis_plan("SELECT x0")]
+    script += [Repair(fixes=[QueryFix(index=0, sql=f"SELECT x{i + 1}")]) for i in range(max_rounds)]
+    g, llm, wh = make(script, {"SELECT x": bad})
+    out = run(g, "q")
+    assert len(wh.executed) == max_rounds + 1          # never more than the budget
+    assert "couldn't answer" in out["answer"]
+    assert len(llm.calls) == 1 + max_rounds  # plan + repairs; no answer call wasted on zero data
+
+
+def test_empty_result_accepted_as_genuine():
+    empty = pd.DataFrame({"n": []})
+    g, llm, wh = make(
+        [analysis_plan("SELECT n"), Repair(fixes=[QueryFix(index=0, sql="SELECT n", accept_empty=True)]), "None found."],
+        {"SELECT n": empty},
+    )
+    out = run(g, "returns in 2019 for brand X?")
+    assert out["queries"][0]["status"] == "empty_ok"
+    assert out["answer"] == "None found."
+
+
+def test_transient_errors_are_not_sent_to_the_model():
+    down = QueryError(QueryErrorKind.TRANSIENT, "503")
+    g, llm, wh = make([analysis_plan("SELECT revenue")], {"revenue": down})
+    out = run(g, "q")
+    assert len(llm.calls) == 1  # plan only - no repair, no answer
+    assert "temporarily unavailable" in out["answer"]
+
+
+def test_partial_failure_still_answers():
+    down = QueryError(QueryErrorKind.TRANSIENT, "503")
+    g, llm, wh = make([analysis_plan("SELECT revenue", "SELECT churn"), "Partial answer."],
+                      {"revenue": REVENUE, "churn": down})
+    out = run(g, "q")
+    assert out["answer"] == "Partial answer."
+    assert "not available" in llm.calls[-1]["prompt"]
+
+
+def test_non_select_is_rejected_before_the_warehouse():
+    g, llm, wh = make([analysis_plan("DELETE FROM orders"),
+                       Repair(fixes=[QueryFix(index=0, sql="SELECT revenue")]), "ok"],
+                      {"revenue": REVENUE})
+    out = run(g, "q")
+    assert all("DELETE" not in s for s in wh.executed)
+    assert out["queries"][0]["status"] == "ok"
+
+
+@pytest.mark.parametrize("fail_at", ["plan", "answer"])
+def test_model_outage_never_raises(fail_at):
+    outage = LLMError("all models down")
+    script = [outage] if fail_at == "plan" else [analysis_plan("SELECT revenue"), outage]
+    g, llm, wh = make(script, {"revenue": REVENUE})
+    out = run(g, "q")
+    if fail_at == "plan":
+        assert "temporarily unavailable" in out["answer"]
+    else:  # degrades to showing the raw figures
+        assert "figures I retrieved" in out["answer"] and "1200.0" in out["answer"]
+
+
+def test_history_carries_across_turns_in_same_thread_only():
+    g, llm, wh = make([Plan(intent="smalltalk", standalone_question="q", reply="Hi!"),
+                       Plan(intent="smalltalk", standalone_question="q", reply="Again!"),
+                       Plan(intent="smalltalk", standalone_question="q", reply="Fresh")], {})
+    run(g, "hello", thread="a")
+    run(g, "second", thread="a")
+    assert "hello" in llm.calls[1]["prompt"]
+    run(g, "other thread", thread="b")
+    assert "hello" not in llm.calls[2]["prompt"]
+
+
+def test_report_uses_reasoning_model():
+    plan = analysis_plan("SELECT revenue")
+    plan.response_format = "report"
+    g, llm, wh = make([plan, "## Executive summary"], {"revenue": REVENUE})
+    run(g, "create a Q1 report")
+    assert llm.calls[-1]["model"] == get_settings().llm.reasoning_model

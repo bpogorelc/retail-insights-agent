@@ -13,18 +13,23 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+import uuid
 from collections.abc import Callable
 
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
+from rich.syntax import Syntax
 from rich.table import Table
 
 from retail_agent import __version__
 from retail_agent.config import User, get_settings, load_persona, load_users
+from retail_agent.llm import LLMError
 from retail_agent.tools.bigquery import BigQueryClient, QueryError
 
 console = Console()
+
+STATUS_STYLE = {"ok": "green", "empty_ok": "yellow", "empty": "yellow", "error": "red", "pending": "dim"}
 
 
 class ChatSession:
@@ -32,14 +37,42 @@ class ChatSession:
         self.settings = get_settings()
         self.user = user
         self.bq = BigQueryClient(self.settings)
+        self._graph = None
+        self.thread_id = self._new_thread()
+        self.last_turn: dict | None = None
         self.commands: dict[str, tuple[Callable[[list[str]], None], str]] = {
             "/help": (self.cmd_help, "Show this help"),
             "/whoami": (self.cmd_whoami, "Show the current user and data scope"),
-            "/user": (self.cmd_user, "Switch user: /user <id>"),
+            "/user": (self.cmd_user, "Switch user (starts a new conversation): /user <id>"),
+            "/new": (self.cmd_new, "Start a new conversation"),
+            "/sql": (self.cmd_sql, "Show the queries behind the last answer"),
             "/schema": (self.cmd_schema, "Show available tables or one table: /schema [table]"),
             "/persona": (self.cmd_persona, "Show the active report persona"),
             "/exit": (self.cmd_exit, "Leave the chat"),
         }
+
+    def _new_thread(self) -> str:
+        return f"{self.user.user_id}-{uuid.uuid4().hex[:8]}"
+
+    @property
+    def graph(self):
+        """Built on first use so slash commands work even without API keys."""
+        if self._graph is None:
+            from langgraph.checkpoint.memory import MemorySaver
+
+            from retail_agent.agent.graph import AgentDeps, build_graph
+            from retail_agent.llm import GeminiClient
+            from retail_agent.schema_context import load_schema, schema_prompt
+
+            deps = AgentDeps(
+                llm=GeminiClient(self.settings),
+                warehouse=self.bq,
+                settings=self.settings,
+                schema_text=schema_prompt(load_schema(self.bq, self.settings), self.settings),
+                users=load_users(self.settings),
+            )
+            self._graph = build_graph(deps, checkpointer=MemorySaver())
+        return self._graph
 
     # -- commands ---------------------------------------------------------
     def cmd_help(self, _: list[str]) -> None:
@@ -61,7 +94,30 @@ class ChatSession:
             console.print(f"Known users: {', '.join(users)}")
             return
         self.user = users[args[0]]
-        console.print(f"Switched to [bold]{self.user.display_name}[/].")
+        # Never carry one user's conversation into another user's session.
+        self.thread_id = self._new_thread()
+        self.last_turn = None
+        console.print(f"Switched to [bold]{self.user.display_name}[/]. New conversation started.")
+
+    def cmd_new(self, _: list[str]) -> None:
+        self.thread_id = self._new_thread()
+        self.last_turn = None
+        console.print("New conversation started.")
+
+    def cmd_sql(self, _: list[str]) -> None:
+        queries = (self.last_turn or {}).get("queries") or []
+        if not queries:
+            console.print("No queries were run for the last answer.")
+            return
+        for i, q in enumerate(queries, 1):
+            style = STATUS_STYLE.get(q["status"], "white")
+            meta = f"[{style}]{q['status']}[/] · attempts {q.get('attempts', 1)}"
+            if q["status"] == "ok":
+                meta += f" · {q.get('row_count', 0)} rows · {q.get('bytes_processed', 0) / 1e6:.1f} MB scanned"
+            if q.get("error"):
+                meta += f"\n[red]{q['error'][:300]}[/]"
+            console.print(f"[bold]{i}. {q['purpose']}[/]\n{meta}")
+            console.print(Syntax(q["sql"], "sql", word_wrap=True, background_color="default"))
 
     def cmd_schema(self, args: list[str]) -> None:
         tables = self.settings.bigquery.allowed_tables
@@ -100,8 +156,43 @@ class ChatSession:
         self.chat(text)
 
     def chat(self, text: str) -> None:
-        # Placeholder until the LangGraph agent is wired in.
-        console.print(Markdown(f"_(agent not wired yet)_ You asked: **{text}**"))
+        from retail_agent.agent.graph import new_turn_input
+
+        config = {"configurable": {"thread_id": self.thread_id}}
+        with console.status("[cyan]Analysing...[/]", spinner="dots"):
+            result = self.graph.invoke(new_turn_input(self.user.user_id, text), config)
+        self.last_turn = result
+        console.print()
+        console.print(Markdown(result.get("answer") or "_(no answer)_"))
+        console.print(self._footer(result))
+
+    @staticmethod
+    def _footer(result: dict) -> str:
+        calls = result.get("llm_calls", [])
+        queries = result.get("queries", [])
+        tokens = sum(c["input_tokens"] + c["output_tokens"] for c in calls)
+        secs = sum(c["latency_s"] for c in calls)
+        parts = [f"{len(calls)} model call{'s' * (len(calls) != 1)}", f"{tokens:,} tokens", f"{secs:.1f}s model time"]
+        if queries:
+            repaired = sum(1 for q in queries if q.get("attempts", 1) > 1)
+            parts.append(f"{len(queries)} quer{'ies' if len(queries) != 1 else 'y'}"
+                         + (f" ({repaired} self-corrected)" if repaired else ""))
+            parts.append("/sql to inspect")
+        return "[dim]" + " · ".join(parts) + "[/]\n"
+
+
+def _setup_logging(settings) -> None:
+    """Logs go to var/logs/agent.log, never to the chat window."""
+    log_dir = settings.state_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=settings.log_level,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        handlers=[logging.FileHandler(log_dir / "agent.log", encoding="utf-8")],
+        force=True,
+    )
+    for noisy in ("google", "google_genai", "urllib3", "httpx", "httpx2", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 def _read_line(prompt: str) -> str:
@@ -120,10 +211,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     settings = get_settings()
-    logging.basicConfig(level=settings.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    # Keep the chat clean - library chatter goes to the trace files later.
-    for noisy in ("google", "urllib3", "httpx"):
-        logging.getLogger(noisy).setLevel(logging.WARNING)
+    _setup_logging(settings)
+    # Windows consoles default to a legacy code page; force UTF-8 so bullets,
+    # dashes and currency symbols in answers render correctly.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
+        except (AttributeError, ValueError):
+            pass
 
     users = load_users(settings)
     if args.user not in users:
@@ -150,6 +245,8 @@ def main(argv: list[str] | None = None) -> int:
             break
         except QueryError as exc:
             console.print(f"[yellow]Data warehouse problem ({exc.kind.value}):[/] {exc.message}")
+        except LLMError as exc:
+            console.print(f"[yellow]AI service problem:[/] {exc}")
         except Exception as exc:  # noqa: BLE001 - the UI must never crash
             logging.getLogger(__name__).exception("unhandled error in turn")
             console.print(f"[red]Something went wrong:[/] {exc}. You can keep chatting.")
