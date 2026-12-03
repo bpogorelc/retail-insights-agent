@@ -1,11 +1,18 @@
 """The agent as a LangGraph state machine.
 
-    START -> plan --(analysis)--> execute --(fixable failures, budget left)--> repair -+
-               |                     ^                                                |
-               |                     +------------------------------------------------+
-               |                     |
-               |                     +--(done)--> answer --> finalize -> END
-               +--(anything else)-------------> respond --> finalize -> END
+    START -> guard --(blocked)--------------------------------------> finalize -> END
+               |
+               +--> plan --(analysis)--> execute --(fixable failures, budget left)--> repair -+
+                      |                     ^                                                |
+                      |                     +------------------------------------------------+
+                      |                     |
+                      |                     +--(done)--> answer --> finalize -> END
+                      +--(anything else)-------------> respond --> finalize -> END
+
+Safety (see retail_agent.safety): `guard` screens input before any model call;
+`execute` passes every query through the SQL firewall (policy checks + brand
+scoping) and every result through the result guard before the model sees it;
+`finalize` scrubs PII patterns from all text shown to the user.
 
 Design choices:
   * A normal analysis question costs 2 model calls (plan + answer); each repair
@@ -32,6 +39,10 @@ from retail_agent.agent import prompts
 from retail_agent.agent.models import AgentState, LLMCall, Plan, QueryRecord, Repair
 from retail_agent.config import Settings, User, load_persona
 from retail_agent.llm import ChatModel, LLMError, LLMResponse
+from retail_agent.safety.input_guard import check_input
+from retail_agent.safety.pii import scrub
+from retail_agent.safety.result_guard import guard_result
+from retail_agent.safety.sql_firewall import SQLFirewall
 from retail_agent.tools.bigquery import QueryError, QueryErrorKind, QueryResult
 
 log = logging.getLogger(__name__)
@@ -54,6 +65,11 @@ class AgentDeps:
     settings: Settings
     schema_text: str
     users: dict[str, User]
+    firewall: SQLFirewall
+
+    def user(self, user_id: str) -> User:
+        # Unknown identities get no data access at all (fail closed).
+        return self.users.get(user_id) or User(user_id=user_id, display_name=user_id, role="unknown", brands=())
 
 
 # ---------------------------------------------------------------------------
@@ -118,7 +134,16 @@ def _needs_repair(q: QueryRecord) -> bool:
     return q["status"] == "error" and q.get("error_kind") in (
         QueryErrorKind.SYNTAX.value,
         QueryErrorKind.TOO_EXPENSIVE.value,
+        QueryErrorKind.POLICY.value,
     )
+
+
+def _access_text(user: User) -> str:
+    if user.unrestricted:
+        return "all brands"
+    if not user.brands:
+        return "no brands (no data access)"
+    return "only these brands: " + ", ".join(user.brands) + " (all other brands are hidden from this user)"
 
 
 def _succeeded(q: QueryRecord) -> bool:
@@ -134,12 +159,28 @@ def build_graph(deps: AgentDeps, checkpointer=None):
     settings = deps.settings
     max_repair_rounds = max(settings.max_sql_attempts - 1, 0)
 
+    # -- guard ---------------------------------------------------------------
+    def guard(state: AgentState) -> dict:
+        verdict = check_input(state["question"])
+        if verdict.allowed:
+            return {}
+        log.warning("security.input_blocked user=%s category=%s", state["user_id"], verdict.category)
+        return {
+            "plan": {"intent": "blocked"},
+            "answer": verdict.reply,
+            "security_events": [*state.get("security_events", []), f"input_blocked:{verdict.category}"],
+        }
+
+    def route_after_guard(state: AgentState) -> str:
+        return "finalize" if state.get("plan", {}).get("intent") == "blocked" else "plan"
+
     # -- plan ---------------------------------------------------------------
     def plan(state: AgentState) -> dict:
-        user = deps.users.get(state["user_id"])
+        user = deps.user(state["user_id"])
         prompt = prompts.PLANNER_USER.format(
             today=_today(),
-            user_name=user.display_name if user else state["user_id"],
+            user_name=user.display_name,
+            access=_access_text(user),
             history=_format_history(state.get("history", [])),
             question=state["question"],
         )
@@ -185,35 +226,52 @@ def build_graph(deps: AgentDeps, checkpointer=None):
 
     # -- execute -------------------------------------------------------------
     def execute(state: AgentState) -> dict:
+        user = deps.user(state["user_id"])
         queries = [dict(q) for q in state["queries"]]
+        events = list(state.get("security_events", []))
         for q in queries:
             if q["status"] != "pending":
                 continue
-            sql = q["sql"]
-            if not sql.lstrip("( \n").lower().startswith(("select", "with")):
-                q.update(status="error", error="Only SELECT queries are allowed.",
-                         error_kind=QueryErrorKind.SYNTAX.value)
-                continue
             try:
-                deps.warehouse.dry_run(sql)
-                res = deps.warehouse.execute(sql)
+                checked = deps.firewall.check(q["sql"], user)
+                q.update(executed_sql=checked.sql, scoped=checked.scoped)
+                deps.warehouse.dry_run(checked.sql)
+                res = deps.warehouse.execute(checked.sql)
             except QueryError as exc:
+                if exc.kind in (QueryErrorKind.POLICY, QueryErrorKind.FORBIDDEN):
+                    events.append(f"sql_blocked:{exc.message[:80]}")
+                    log.warning("security.sql_blocked user=%s reason=%s", user.user_id, exc.message[:200])
                 q.update(status="error", error=exc.message[:500], error_kind=exc.kind.value)
+                log.info("query.failed attempt=%s kind=%s error=%s", q.get("attempts"), exc.kind.value, exc.message[:200])
                 continue
             except Exception as exc:  # noqa: BLE001 - never let one query kill the turn
                 q.update(status="error", error=str(exc)[:500], error_kind=QueryErrorKind.UNKNOWN.value)
+                log.info("query.failed attempt=%s kind=unknown error=%s", q.get("attempts"), str(exc)[:200])
                 continue
+
+            guarded = guard_result(res.df, settings)
+            df = guarded.df
+            if guarded.notes:
+                events += [f"result_guard:{n}" for n in guarded.notes]
+            if df.empty:
+                # Rows existing but all suppressed for privacy is a final answer, not a SQL bug.
+                status = "empty_ok" if not res.is_empty else "empty"
+            else:
+                status = "ok"
             q.update(
-                status="empty" if res.is_empty else "ok",
-                columns=[str(c) for c in res.df.columns],
-                rows=_rows(res.df, ROWS_KEPT),
-                row_count=len(res.df),
+                status=status,
+                columns=[str(c) for c in df.columns],
+                rows=_rows(df, ROWS_KEPT),
+                row_count=len(df),
                 truncated=res.truncated,
                 bytes_processed=res.bytes_processed,
+                privacy_notes=guarded.notes,
                 error="",
                 error_kind="",
             )
-        return {"queries": queries}
+            if status == "empty":
+                log.info("query.empty attempt=%s", q.get("attempts"))
+        return {"queries": queries, "security_events": events}
 
     def route_after_execute(state: AgentState) -> str:
         if state.get("repair_rounds", 0) < max_repair_rounds and any(
@@ -260,6 +318,14 @@ def build_graph(deps: AgentDeps, checkpointer=None):
         good = [q for q in queries if _succeeded(q)]
         if not good:
             kinds = {q.get("error_kind") for q in queries}
+            if QueryErrorKind.FORBIDDEN.value in kinds:
+                return {"answer": "You don't have access to any brand data yet. Please ask an administrator to grant access."}
+            if QueryErrorKind.POLICY.value in kinds:
+                return {
+                    "answer": "I can't answer that in a way that respects our data-privacy rules "
+                    "(no personal details, demographics only in aggregate). "
+                    "Try asking for an aggregated view, e.g. totals by country, age group or traffic source."
+                }
             if QueryErrorKind.TRANSIENT.value in kinds:
                 reason = "the data warehouse is temporarily unavailable"
             elif QueryErrorKind.AUTH.value in kinds:
@@ -276,17 +342,19 @@ def build_graph(deps: AgentDeps, checkpointer=None):
         blocks = []
         for i, q in enumerate(queries, 1):
             head = f"### Result {i}: {q['purpose']}"
+            privacy = "".join(f"\n(privacy: {n})" for n in q.get("privacy_notes", []))
             if q["status"] == "ok":
                 note = " (first rows only)" if q.get("truncated") or q.get("row_count", 0) > ROWS_FOR_MODEL else ""
-                blocks.append(f"{head}{note}\n{_table_text(q, ROWS_FOR_MODEL)}")
+                blocks.append(f"{head}{note}\n{_table_text(q, ROWS_FOR_MODEL)}{privacy}")
             elif q["status"] == "empty_ok":
-                blocks.append(f"{head}\n(no matching rows)")
+                blocks.append(f"{head}\n(no rows to show){privacy}")
             else:
                 blocks.append(f"{head}\n(not available: {q.get('error_kind') or 'no rows'})")
 
         is_report = state["plan"].get("response_format") == "report"
         system = prompts.ANSWER_SYSTEM.format(
             persona=load_persona(settings).as_prompt(),
+            access=_access_text(deps.user(state["user_id"])),
             format_rules=prompts.REPORT_FORMAT_RULES if is_report else "",
         )
         try:
@@ -312,14 +380,24 @@ def build_graph(deps: AgentDeps, checkpointer=None):
 
     # -- finalize ------------------------------------------------------------
     def finalize(state: AgentState) -> dict:
+        # Last line of defence: nothing PII-shaped leaves the system or enters history.
+        answer_text, kinds = scrub(state.get("answer", ""))
+        question_text, _ = scrub(state["question"])
+        events = list(state.get("security_events", []))
+        if kinds:
+            events.append("output_scrubbed:" + ",".join(kinds))
+            log.warning("security.output_scrubbed user=%s kinds=%s", state["user_id"], kinds)
         return {
+            "answer": answer_text,
+            "security_events": events,
             "history": [
-                {"role": "user", "content": state["question"]},
-                {"role": "assistant", "content": state.get("answer", "")[:1500]},
-            ]
+                {"role": "user", "content": question_text},
+                {"role": "assistant", "content": answer_text[:1500]},
+            ],
         }
 
     g = StateGraph(AgentState)
+    g.add_node("guard", guard)
     g.add_node("plan", plan)
     g.add_node("respond", respond)
     g.add_node("execute", execute)
@@ -327,7 +405,8 @@ def build_graph(deps: AgentDeps, checkpointer=None):
     g.add_node("answer", answer)
     g.add_node("finalize", finalize)
 
-    g.add_edge(START, "plan")
+    g.add_edge(START, "guard")
+    g.add_conditional_edges("guard", route_after_guard, {"plan": "plan", "finalize": "finalize"})
     g.add_conditional_edges("plan", route_after_plan, {"execute": "execute", "respond": "respond"})
     g.add_conditional_edges("execute", route_after_execute, {"repair": "repair", "answer": "answer"})
     g.add_edge("repair", "execute")
@@ -347,4 +426,5 @@ def new_turn_input(user_id: str, question: str) -> dict:
         "repair_rounds": 0,
         "answer": "",
         "llm_calls": [],
+        "security_events": [],
     }

@@ -56,7 +56,10 @@ QueryStatus = Literal["pending", "ok", "empty", "empty_ok", "error"]
 
 class QueryRecord(TypedDict, total=False):
     purpose: str
-    sql: str
+    sql: str              # as written by the model
+    executed_sql: str     # after firewall rewrite (brand scope, PII-free users)
+    scoped: bool
+    privacy_notes: list[str]
     status: QueryStatus
     error: str
     error_kind: str
@@ -88,3 +91,4 @@ class AgentState(TypedDict, total=False):
     repair_rounds: int
     answer: str
     llm_calls: list[LLMCall]
+    security_events: list[str]

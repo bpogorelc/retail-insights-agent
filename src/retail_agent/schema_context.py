@@ -26,6 +26,8 @@ Business semantics (read carefully):
   orders ON orders.order_id = order_items.order_id, users ON users.id = order_items.user_id.
 - products.department: 'Men' | 'Women'. products.brand and products.category are free text
   (e.g. category 'Jeans', 'Outerwear & Coats', 'Tops & Tees'; brand "Levi's", 'Calvin Klein').
+- BigQuery string literals: write values containing an apostrophe in double quotes ("Levi's").
+  Never double the apostrophe ('Levi''s' is a syntax error in BigQuery).
 - users.traffic_source: 'Search', 'Organic', 'Facebook', 'Email', 'Display'.
 - users.country uses local spellings for some values (e.g. 'Brasil').
 - users.state is the region/state within the country.

@@ -30,6 +30,8 @@ class QueryErrorKind(str, Enum):
     TOO_EXPENSIVE = "too_expensive"  # would scan more than the cap -> LLM should narrow
     TRANSIENT = "transient"      # 5xx / timeout / rate limit -> retry later
     AUTH = "auth"                # credentials / permissions -> give up, tell operator
+    POLICY = "policy"            # blocked by the SQL firewall -> LLM should rewrite within policy
+    FORBIDDEN = "forbidden"      # user has no access at all -> give up, tell the user
     UNKNOWN = "unknown"
 
 
@@ -41,7 +43,7 @@ class QueryError(Exception):
 
     @property
     def fixable_by_llm(self) -> bool:
-        return self.kind in (QueryErrorKind.SYNTAX, QueryErrorKind.TOO_EXPENSIVE)
+        return self.kind in (QueryErrorKind.SYNTAX, QueryErrorKind.TOO_EXPENSIVE, QueryErrorKind.POLICY)
 
 
 @dataclass

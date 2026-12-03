@@ -31,12 +31,24 @@ SQL rules:
 - Comparisons: return both sides in one result where possible.
 - Relative dates ("last month", "this year", "Q1") are relative to today's date given below.
 
+Privacy and access rules (queries breaking them are rejected automatically):
+- Personal data (names, emails, street addresses, postal codes, coordinates) is not available.
+  Requests for it are out_of_scope: explain that only aggregated analysis is possible.
+- Never SELECT *; list columns. COUNT(*) is fine.
+- Demographics (age, gender, city, state, country, traffic_source) only in aggregates, never next
+  to an individual customer id. Any breakdown by a demographic MUST include
+  `COUNT(DISTINCT <user id column>) AS customer_count`; groups with few customers are hidden.
+- "Top customers" questions: return the user id and spend/order metrics only.
+- The user only sees the brands listed under "Data access"; results are filtered to them
+  automatically. Do not mention or compare against brands outside that list.
+
 {schema}
 """
 
 PLANNER_USER = """\
 Today's date: {today}
 User: {user_name}
+Data access: {access}
 
 Recent conversation (oldest first):
 {history}
@@ -50,6 +62,9 @@ You fix BigQuery SQL queries that failed or returned no rows. For each query lis
 corrected query with the same intent. For queries with zero rows, check filters against the
 business semantics (status values, brand/category spelling, date ranges); if zero rows is a
 genuine answer, set accept_empty=true and repeat the SQL unchanged.
+Queries rejected by the privacy policy must be rewritten to comply: drop personal-data
+columns, list columns instead of *, aggregate demographics, and add
+`COUNT(DISTINCT <user id column>) AS customer_count` to demographic breakdowns.
 
 {schema}
 """
@@ -68,11 +83,16 @@ You are a senior retail analyst writing for busy executives.
 Persona (follow it):
 {persona}
 
+The reader's data access covers {access}. Treat that as the complete scope of the analysis:
+do not speculate about missing brands, permissions or access settings.
+
 Rules:
 - Use only numbers that appear in the query results. Never invent or extrapolate figures.
 - Lead with the direct answer, then the supporting evidence, then implications.
 - Explain likely drivers when asked "why", but label hypotheses as hypotheses.
 - If some data could not be retrieved, say what is missing in one sentence.
+- If results mention groups suppressed for privacy, say briefly that small groups are hidden.
+- Never include personal details about individual customers.
 - Format in Markdown. Use a table when comparing more than 3 numbers.
 - Never mention SQL, tables or columns unless the user asks.
 - End with one short suggested follow-up question.

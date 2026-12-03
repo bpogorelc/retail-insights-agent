@@ -62,14 +62,17 @@ class ChatSession:
 
             from retail_agent.agent.graph import AgentDeps, build_graph
             from retail_agent.llm import GeminiClient
+            from retail_agent.safety.sql_firewall import SQLFirewall
             from retail_agent.schema_context import load_schema, schema_prompt
 
+            schema = load_schema(self.bq, self.settings)
             deps = AgentDeps(
                 llm=GeminiClient(self.settings),
                 warehouse=self.bq,
                 settings=self.settings,
-                schema_text=schema_prompt(load_schema(self.bq, self.settings), self.settings),
+                schema_text=schema_prompt(schema, self.settings),
                 users=load_users(self.settings),
+                firewall=SQLFirewall(schema, self.settings),
             )
             self._graph = build_graph(deps, checkpointer=MemorySaver())
         return self._graph
@@ -114,6 +117,10 @@ class ChatSession:
             meta = f"[{style}]{q['status']}[/] · attempts {q.get('attempts', 1)}"
             if q["status"] == "ok":
                 meta += f" · {q.get('row_count', 0)} rows · {q.get('bytes_processed', 0) / 1e6:.1f} MB scanned"
+            if q.get("scoped"):
+                meta += " · [cyan]brand filter applied[/]"
+            for note in q.get("privacy_notes", []):
+                meta += f"\n[yellow]privacy: {note}[/]"
             if q.get("error"):
                 meta += f"\n[red]{q['error'][:300]}[/]"
             console.print(f"[bold]{i}. {q['purpose']}[/]\n{meta}")
@@ -178,6 +185,9 @@ class ChatSession:
             parts.append(f"{len(queries)} quer{'ies' if len(queries) != 1 else 'y'}"
                          + (f" ({repaired} self-corrected)" if repaired else ""))
             parts.append("/sql to inspect")
+        events = result.get("security_events", [])
+        if events:
+            parts.append(f"[yellow]{len(events)} safety event{'s' * (len(events) != 1)}[/]")
         return "[dim]" + " · ".join(parts) + "[/]\n"
 
 
