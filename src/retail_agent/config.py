@@ -54,6 +54,14 @@ class LLMSettings:
     request_timeout_s: int
     max_retries: int
     max_tokens_per_turn: int
+    max_wait_s: float = 20.0
+    breaker_failures: int = 3
+    breaker_cooldown_s: float = 60.0
+    pricing: dict[str, dict[str, float]] = field(default_factory=dict)
+
+    def cost_usd(self, model: str, input_tokens: int, output_tokens: int) -> float:
+        price = self.pricing.get(model) or {}
+        return (input_tokens * price.get("input", 0.0) + output_tokens * price.get("output", 0.0)) / 1e6
 
 
 @dataclass(frozen=True)
@@ -77,6 +85,7 @@ class Settings:
     aggregate_only_columns: frozenset[str]
     min_group_size: int
     max_cost_usd_per_question: float
+    bigquery_usd_per_tib: float
     state_dir: Path
     persona_file: Path
     users_file: Path
@@ -111,6 +120,10 @@ def get_settings() -> Settings:
             request_timeout_s=int(llm["request_timeout_s"]),
             max_retries=int(llm["max_retries"]),
             max_tokens_per_turn=_env("max_tokens_per_turn", int(llm["max_tokens_per_turn"])),
+            max_wait_s=float(llm.get("max_wait_s", 20)),
+            breaker_failures=int(llm.get("breaker_failures", 3)),
+            breaker_cooldown_s=float(llm.get("breaker_cooldown_s", 60)),
+            pricing={m: {k: float(v) for k, v in pr.items()} for m, pr in (llm.get("pricing") or {}).items()},
         ),
         bigquery=BigQuerySettings(
             dataset=bq["dataset"],
@@ -126,6 +139,7 @@ def get_settings() -> Settings:
         max_cost_usd_per_question=_env(
             "max_cost_usd_per_question", float(cfg["budget"]["max_cost_usd_per_question"])
         ),
+        bigquery_usd_per_tib=float(cfg["budget"].get("bigquery_usd_per_tib", 6.25)),
         state_dir=p("state_dir"),
         persona_file=p("persona_file"),
         users_file=p("users_file"),

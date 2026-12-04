@@ -96,6 +96,10 @@ class LLMCall(TypedDict):
     input_tokens: int
     output_tokens: int
     latency_s: float
+    cost_usd: float      # estimated from llm.pricing
+    retries: int         # transient errors retried
+    fallbacks: int       # models skipped/failed before this one answered
+    rate_wait_s: float   # time waited for a rate-limit slot
 
 
 class AgentState(TypedDict, total=False):
@@ -116,3 +120,5 @@ class AgentState(TypedDict, total=False):
     saved_report_id: int | None
     # Reports awaiting the user's delete confirmation: [{id, title, created_at}]
     pending_delete: list[dict]
+    # Tokens and estimated cost of the turn: {tokens, llm_usd, bq_usd, cost_usd, bytes_scanned}
+    usage: dict

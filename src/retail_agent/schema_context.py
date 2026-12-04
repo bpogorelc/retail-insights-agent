@@ -34,6 +34,10 @@ Business semantics (read carefully):
 - Data spans 2019 to today and is refreshed daily; the current month is incomplete.
 - All timestamps are UTC (TIMESTAMP type): use DATE(created_at), DATE_TRUNC(DATE(created_at), MONTH),
   EXTRACT(YEAR FROM created_at).
+- Month/quarter/year arithmetic only works on DATE: DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH),
+  DATE_TRUNC(CURRENT_DATE(), MONTH). TIMESTAMP_SUB/TIMESTAMP_ADD reject MONTH, QUARTER and YEAR.
+  Example "last month": DATE(created_at) >= DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH)
+  AND DATE(created_at) < DATE_TRUNC(CURRENT_DATE(), MONTH).
 - Customer-level questions must aggregate (counts, sums, averages). Never list individual people.
 """
 

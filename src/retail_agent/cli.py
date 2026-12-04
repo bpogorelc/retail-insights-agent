@@ -223,6 +223,15 @@ class ChatSession:
         tokens = sum(c["input_tokens"] + c["output_tokens"] for c in calls)
         secs = sum(c["latency_s"] for c in calls)
         parts = [f"{len(calls)} model call{'s' * (len(calls) != 1)}", f"{tokens:,} tokens", f"{secs:.1f}s model time"]
+        cost = (result.get("usage") or {}).get("cost_usd")
+        if cost is not None:
+            parts.append(f"~${cost:.4f}")
+        retries = sum(c.get("retries", 0) for c in calls)
+        fallbacks = sum(c.get("fallbacks", 0) for c in calls)
+        waited = sum(c.get("rate_wait_s", 0.0) for c in calls)
+        if retries or fallbacks or waited:
+            parts.append(f"[yellow]{retries} retr{'ies' if retries != 1 else 'y'}, {fallbacks} fallback"
+                         f"{'s' * (fallbacks != 1)}, {waited:.0f}s rate-limit wait[/]")
         if queries:
             repaired = sum(1 for q in queries if q.get("attempts", 1) > 1)
             parts.append(f"{len(queries)} quer{'ies' if len(queries) != 1 else 'y'}"

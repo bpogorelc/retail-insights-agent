@@ -31,8 +31,27 @@ llm:
     gemini-embedding-2:    {rpm: 100, rpd: 1000}
   temperature: 0.1
   request_timeout_s: 60
-  max_retries: 3              # transient API errors (429/5xx) per call
+  max_retries: 3              # attempts per model for transient errors (429/5xx/timeouts)
+  max_wait_s: 20              # longest wait for a per-minute slot before trying another model
+  breaker_failures: 3         # consecutive failures that open a model's circuit breaker
+  breaker_cooldown_s: 60      # how long an open breaker refuses calls
   max_tokens_per_turn: 60000  # hard budget across all LLM calls of one user turn
+
+  # USD per 1M tokens {input, output}, used for the per-question cost budget
+  # and the cost shown after each answer. Paid-tier Standard text prices from
+  # the Gemini Developer API pricing page (checked 2026-12-04); output includes
+  # thinking tokens. Free-tier usage is not billed, so these are what the same
+  # traffic would cost in production.
+  pricing:
+    gemini-3.5-flash-lite: {input: 0.30, output: 2.50}
+    gemini-3.1-flash-lite: {input: 0.25, output: 1.50}
+    # Promotional $0.75 / $3.75 until 2026-12-31; the 2027 list price is used
+    # so the budget does not silently loosen when the promotion ends.
+    gemini-3.8-flash:      {input: 1.50, output: 7.50}
+    # Gemma is offered on the free tier only (no paid price exists).
+    gemma-4-31b-it:        {input: 0.0,  output: 0.0}
+    gemma-4-26b-a4b-it:    {input: 0.0,  output: 0.0}
+    gemini-embedding-2:    {input: 0.20, output: 0.0}   # text input
 
 bigquery:
   dataset: bigquery-public-data.thelook_ecommerce
@@ -69,9 +88,11 @@ safety:
   min_group_size: 5
 
 budget:
-  # Per-question ceiling across all LLM + BigQuery calls. Design-level
-  # requirement; the prototype enforces llm.max_tokens_per_turn instead.
+  # Per-question ceiling across all LLM + BigQuery calls (estimated from
+  # llm.pricing and bytes scanned). When reached, the agent stops spending:
+  # no further repair rounds, and the answer falls back to the raw figures.
   max_cost_usd_per_question: 1.00
+  bigquery_usd_per_tib: 6.25   # on-demand query pricing
 
 paths:
   state_dir: var          # reports DB, traces, user memory

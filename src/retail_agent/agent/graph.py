@@ -31,6 +31,9 @@ Design choices:
   * Only fixable failures (bad SQL, too expensive, empty result) are sent back to
     the model. Outages and permission errors are not - retrying them through the
     model would just burn tokens.
+  * Every question has a token and cost budget (settings: llm.max_tokens_per_turn,
+    budget.max_cost_usd_per_question). Once it is spent, no further repair
+    rounds run and the answer falls back to the raw figures.
 """
 
 from __future__ import annotations
@@ -95,15 +98,49 @@ def _today() -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
 
-def _record_call(state: AgentState, node: str, resp: LLMResponse) -> list[LLMCall]:
+def _record_call(state: AgentState, node: str, resp: LLMResponse, settings: Settings) -> list[LLMCall]:
     call: LLMCall = {
         "node": node,
         "model": resp.model,
         "input_tokens": resp.input_tokens,
         "output_tokens": resp.output_tokens,
         "latency_s": round(resp.latency_s, 2),
+        "cost_usd": settings.llm.cost_usd(resp.model, resp.input_tokens, resp.output_tokens),
+        "retries": getattr(resp, "retries", 0),
+        "fallbacks": getattr(resp, "fallbacks", 0),
+        "rate_wait_s": getattr(resp, "rate_wait_s", 0.0),
     }
     return [*state.get("llm_calls", []), call]
+
+
+def usage(state: AgentState, settings: Settings) -> dict:
+    """Tokens and estimated cost of the turn so far (model calls + warehouse scans)."""
+    calls = state.get("llm_calls", [])
+    tokens = sum(c["input_tokens"] + c["output_tokens"] for c in calls)
+    llm_usd = sum(c.get("cost_usd", 0.0) for c in calls)
+    scanned = sum(q.get("bytes_processed", 0) or 0 for q in state.get("queries", []))
+    bq_usd = scanned / 2**40 * settings.bigquery_usd_per_tib
+    return {"tokens": tokens, "llm_usd": llm_usd, "bq_usd": bq_usd, "cost_usd": llm_usd + bq_usd,
+            "bytes_scanned": scanned}
+
+
+def _over_budget(state: AgentState, settings: Settings) -> str | None:
+    u = usage(state, settings)
+    if u["tokens"] >= settings.llm.max_tokens_per_turn:
+        return f"token budget ({settings.llm.max_tokens_per_turn:,} tokens)"
+    if u["cost_usd"] >= settings.max_cost_usd_per_question:
+        return f"cost budget (${settings.max_cost_usd_per_question:.2f})"
+    return None
+
+
+def _raw_tables(queries: list[QueryRecord], max_rows: int = 20) -> str:
+    tables = []
+    for q in queries:
+        cols = q.get("columns", [])
+        md = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
+        md += ["| " + " | ".join("" if v is None else str(v) for v in r) + " |" for r in q.get("rows", [])[:max_rows]]
+        tables.append(f"**{q['purpose']}**\n\n" + "\n".join(md))
+    return "\n\n".join(tables)
 
 
 def _jsonable(value: Any) -> Any:
@@ -243,7 +280,7 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             # Model said "analysis" but wrote no SQL - treat as a direct reply.
             p.intent = "smalltalk"
             p.reply = p.reply or "Could you rephrase that as a question about sales, products, orders or customers?"
-        return {"plan": p.model_dump(), "queries": queries, "llm_calls": _record_call(state, "plan", resp)}
+        return {"plan": p.model_dump(), "queries": queries, "llm_calls": _record_call(state, "plan", resp, settings)}
 
     def route_after_plan(state: AgentState) -> str:
         intent = state["plan"].get("intent")
@@ -401,6 +438,10 @@ def build_graph(deps: AgentDeps, checkpointer=None):
         if state.get("repair_rounds", 0) < max_repair_rounds and any(
             _needs_repair(q) for q in state["queries"]
         ):
+            reason = _over_budget(state, settings)
+            if reason:
+                log.warning("budget.repair_skipped user=%s reason=%s", state["user_id"], reason)
+                return "answer"
             return "repair"
         return "answer"
 
@@ -434,7 +475,7 @@ def build_graph(deps: AgentDeps, checkpointer=None):
                 q["status"] = "empty_ok"
             elif fix.sql.strip() and fix.sql.strip() != q["sql"]:
                 q.update(sql=fix.sql.strip(), status="pending", attempts=q.get("attempts", 1) + 1)
-        return {"queries": queries, "repair_rounds": rounds, "llm_calls": _record_call(state, "repair", resp)}
+        return {"queries": queries, "repair_rounds": rounds, "llm_calls": _record_call(state, "repair", resp, settings)}
 
     # -- answer --------------------------------------------------------------
     def answer(state: AgentState, config: RunnableConfig) -> dict:
@@ -475,6 +516,15 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             else:
                 blocks.append(f"{head}\n(not available: {q.get('error_kind') or 'no rows'})")
 
+        reason = _over_budget(state, settings)
+        if reason:
+            log.warning("budget.exceeded user=%s reason=%s", state["user_id"], reason)
+            return {
+                "answer": f"This question reached its {reason}, so here are the figures without "
+                "further analysis:\n\n" + _raw_tables(good),
+                "security_events": [*state.get("security_events", []), "budget_exceeded"],
+            }
+
         is_report = state["plan"].get("response_format") == "report"
         system = prompts.ANSWER_SYSTEM.format(
             persona=load_persona(settings).as_prompt(),
@@ -490,17 +540,11 @@ def build_graph(deps: AgentDeps, checkpointer=None):
         except LLMError as exc:
             log.error("answer.failed %s", exc)
             # Degrade: show the numbers without narrative rather than nothing.
-            tables = []
-            for q in good:
-                cols = q.get("columns", [])
-                md = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
-                md += ["| " + " | ".join("" if v is None else str(v) for v in r) + " |" for r in q.get("rows", [])[:20]]
-                tables.append(f"**{q['purpose']}**\n\n" + "\n".join(md))
             return {
                 "answer": "The AI summary is temporarily unavailable; here are the figures I retrieved:\n\n"
-                + "\n\n".join(tables)
+                + _raw_tables(good)
             }
-        out: dict = {"answer": resp.text, "llm_calls": _record_call(state, "answer", resp)}
+        out: dict = {"answer": resp.text, "llm_calls": _record_call(state, "answer", resp, settings)}
         if is_report and deps.reports is not None:
             content, _ = scrub(resp.text)
             try:
@@ -536,8 +580,12 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             }
             if rid:
                 answer_text += f"\n\n_Saved as report #{rid}._"
+        u = usage(state, settings)
+        log.info("turn.usage user=%s tokens=%s cost_usd=%.5f bytes=%s calls=%s", state["user_id"],
+                 u["tokens"], u["cost_usd"], u["bytes_scanned"], len(state.get("llm_calls", [])))
         return {
             **out,
+            "usage": u,
             "answer": answer_text,
             "security_events": events,
             "history": [
@@ -585,4 +633,5 @@ def new_turn_input(user_id: str, question: str) -> dict:
         "security_events": [],
         "saved_report_id": None,
         "pending_delete": [],
+        "usage": {},
     }

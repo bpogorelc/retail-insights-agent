@@ -6,6 +6,9 @@ Extends the plain runner in `bq_client.py` with what production use needs:
   * job timeouts and a row cap on results
   * errors classified into categories the agent can react to
     (fix the SQL vs. retry later vs. give up)
+  * transient errors (rate limits, 5xx) retried with exponential backoff, and
+    a circuit breaker that fails fast while the warehouse is down instead of
+    making every query wait for its own timeout
 
 The client is created lazily so the CLI can start (and answer schema or
 report questions) even when GCP credentials are missing.
@@ -14,13 +17,19 @@ report questions) even when GCP credentials are missing.
 from __future__ import annotations
 
 import logging
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, TypeVar
 
 import pandas as pd
+from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_exponential_jitter
 
 from retail_agent.config import BigQuerySettings, Settings, get_settings
+from retail_agent.resilience import CircuitBreaker
+
+R = TypeVar("R")
 
 log = logging.getLogger(__name__)
 
@@ -78,12 +87,54 @@ def _classify(exc: Exception) -> QueryError:
     return QueryError(QueryErrorKind.UNKNOWN, msg)
 
 
+def _is_transient(exc: BaseException) -> bool:
+    return isinstance(exc, QueryError) and exc.kind == QueryErrorKind.TRANSIENT
+
+
 class BigQueryClient:
-    def __init__(self, settings: Settings | None = None) -> None:
+    ATTEMPTS = 3            # per call, transient errors only
+    EXECUTE_ATTEMPTS = 2    # a query that timed out is unlikely to finish on a third try
+
+    def __init__(self, settings: Settings | None = None, client=None,
+                 sleep: Callable[[float], None] = time.sleep) -> None:
         self._settings = settings or get_settings()
         self._cfg: BigQuerySettings = self._settings.bigquery
-        self._client = None
+        self._client = client
+        self._sleep = sleep
         self._schema_cache: dict[str, list[dict[str, Any]]] = {}
+        self.breaker = CircuitBreaker("bigquery", failure_threshold=3, cooldown_s=30)
+
+    def _guarded(self, op: Callable[[], R], attempts: int | None = None) -> R:
+        """Run `op` (which raises classified QueryErrors) with retries for
+        transient errors, behind the circuit breaker."""
+        if not self.breaker.allow():
+            raise QueryError(QueryErrorKind.TRANSIENT,
+                             "The data warehouse is temporarily unavailable (paused after repeated failures).")
+
+        def wrapped() -> R:
+            try:
+                return op()
+            except QueryError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise _classify(exc) from exc
+
+        try:
+            result = Retrying(
+                stop=stop_after_attempt(attempts or self.ATTEMPTS),
+                retry=retry_if_exception(_is_transient),
+                wait=wait_exponential_jitter(initial=1, max=8),
+                sleep=self._sleep,
+                reraise=True,
+                before_sleep=lambda st: log.info("bq.retry attempt=%s error=%s", st.attempt_number,
+                                                 str(st.outcome.exception())[:150] if st.outcome else ""),
+            )(wrapped)
+        except QueryError as exc:
+            if exc.kind == QueryErrorKind.TRANSIENT:
+                self.breaker.failure()
+            raise
+        self.breaker.success()
+        return result
 
     # -- connection -------------------------------------------------------
     @property
@@ -110,13 +161,12 @@ class BigQueryClient:
     # -- public API -------------------------------------------------------
     def dry_run(self, sql: str) -> int:
         """Validate SQL and return estimated bytes scanned. Costs nothing."""
-        try:
+
+        def op() -> int:
             job = self.client.query(sql, job_config=self._job_config(dry_run=True))
-            est = int(job.total_bytes_processed or 0)
-        except QueryError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            raise _classify(exc) from exc
+            return int(job.total_bytes_processed or 0)
+
+        est = self._guarded(op)
         if est > self._cfg.max_bytes_billed:
             raise QueryError(
                 QueryErrorKind.TOO_EXPENSIVE,
@@ -126,17 +176,15 @@ class BigQueryClient:
         return est
 
     def execute(self, sql: str) -> QueryResult:
-        try:
+        def op():
             job = self.client.query(sql, job_config=self._job_config(dry_run=False))
             rows = job.result(
                 timeout=self._cfg.query_timeout_s,
                 max_results=self._cfg.max_result_rows + 1,
             )
-            df = rows.to_dataframe()
-        except QueryError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            raise _classify(exc) from exc
+            return job, rows.to_dataframe()
+
+        job, df = self._guarded(op, attempts=self.EXECUTE_ATTEMPTS)
 
         truncated = len(df) > self._cfg.max_result_rows
         if truncated:
@@ -149,12 +197,7 @@ class BigQueryClient:
         if table not in self._cfg.allowed_tables:
             raise ValueError(f"Table '{table}' is not available.")
         if table not in self._schema_cache:
-            try:
-                t = self.client.get_table(f"{self._cfg.dataset}.{table}")
-            except QueryError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                raise _classify(exc) from exc
+            t = self._guarded(lambda: self.client.get_table(f"{self._cfg.dataset}.{table}"))
             self._schema_cache[table] = [
                 {"name": f.name, "type": f.field_type, "description": f.description or ""}
                 for f in t.schema
