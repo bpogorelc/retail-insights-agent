@@ -7,7 +7,16 @@
                       |                     +------------------------------------------------+
                       |                     |
                       |                     +--(done)--> answer --> finalize -> END
+                      +--(report_action)--> reports --(delete)--> confirm_delete --> finalize
+                      |                        +--(save/list/show)------------------> finalize
                       +--(anything else)-------------> respond --> finalize -> END
+
+Saved reports (see retail_agent.reports): generated reports are saved
+automatically, tagged with the author and the conversation. Deleting is a hard
+delete, so it is a human-in-the-loop step: `reports` resolves the exact list
+of the author's reports, `confirm_delete` pauses the graph with `interrupt()`
+and shows that list, and only an exact typed confirmation deletes those ids.
+The model can only *propose* a selection; it can never delete.
 
 Safety (see retail_agent.safety): `guard` screens input before any model call;
 `execute` passes every query through the SQL firewall (policy checks + brand
@@ -32,13 +41,17 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
+from langchain_core.runnables import RunnableConfig
+
 import pandas as pd
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
 
 from retail_agent.agent import prompts
 from retail_agent.agent.models import AgentState, LLMCall, Plan, QueryRecord, Repair
 from retail_agent.config import Settings, User, load_persona
 from retail_agent.llm import ChatModel, LLMError, LLMResponse
+from retail_agent.reports import Report, ReportStore
 from retail_agent.safety.input_guard import check_input
 from retail_agent.safety.pii import scrub
 from retail_agent.safety.result_guard import guard_result
@@ -66,6 +79,7 @@ class AgentDeps:
     schema_text: str
     users: dict[str, User]
     firewall: SQLFirewall
+    reports: ReportStore | None = None
 
     def user(self, user_id: str) -> User:
         # Unknown identities get no data access at all (fail closed).
@@ -150,6 +164,29 @@ def _succeeded(q: QueryRecord) -> bool:
     return q["status"] in ("ok", "empty_ok")
 
 
+def _thread_id(config: RunnableConfig | None) -> str:
+    return str(((config or {}).get("configurable") or {}).get("thread_id", "default"))
+
+
+def confirmation_phrase(n: int) -> str:
+    """What the user must type to confirm deleting n reports. Typing the count
+    proves they saw how many will go; 'yes' is deliberately not enough."""
+    return f"delete {n}"
+
+
+def _report_table(reports: list[Report]) -> str:
+    lines = ["| # | Title | Created (UTC) |", "|---|---|---|"]
+    for r in reports:
+        s = r.summary()
+        lines.append(f"| {s['id']} | {s['title'].replace('|', '/')} | {s['created_at']} |")
+    return "\n".join(lines)
+
+
+def _title_from(text: str) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= 80 else text[:77].rstrip() + "..."
+
+
 # ---------------------------------------------------------------------------
 # graph
 # ---------------------------------------------------------------------------
@@ -212,6 +249,8 @@ def build_graph(deps: AgentDeps, checkpointer=None):
         intent = state["plan"].get("intent")
         if intent == "analysis":
             return "execute"
+        if intent == "report_action" and state["plan"].get("report"):
+            return "reports"
         return "respond"
 
     # -- respond (no data needed) --------------------------------------------
@@ -220,9 +259,94 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             return {}
         p = state["plan"]
         reply = p.get("reply") or "I can help with questions about sales, products, orders and customers."
-        if p.get("intent") == "report_action":
-            reply += "\n\n_Saved-report management is not enabled yet._"
         return {"answer": reply}
+
+    # -- reports (save / list / show / resolve what to delete) ---------------
+    def reports(state: AgentState, config: RunnableConfig) -> dict:
+        store = deps.reports
+        if store is None:
+            return {"answer": "Saved reports are not enabled in this deployment."}
+        req = state["plan"]["report"]
+        author, thread = state["user_id"], _thread_id(config)
+        action, scope = req.get("action"), req.get("scope") or "all"
+        try:
+            if action == "save":
+                last = state.get("last_answer") or {}
+                if not last.get("content"):
+                    return {"answer": "There is no analysis in this conversation to save yet. Ask a question first."}
+                if last.get("report_id") and not req.get("title"):
+                    return {"answer": f"That answer is already saved as report #{last['report_id']}."}
+                rid = store.save(author_id=author, thread_id=thread,
+                                 title=req.get("title") or _title_from(last.get("question", "")),
+                                 question=last.get("question", ""), content=last["content"],
+                                 sql=last.get("sql", []))
+                log.info("report.saved id=%s author=%s thread=%s", rid, author, thread)
+                return {"answer": f"Saved as report #{rid}.", "last_answer": {**last, "report_id": rid}}
+
+            if action == "show":
+                ids = req.get("ids") or []
+                r = store.get(ids[0], author_id=author) if ids else None
+                if r is None:
+                    # Same reply whether it doesn't exist or belongs to someone else.
+                    return {"answer": "I couldn't find that report among your saved reports."}
+                return {"answer": f"**Report #{r.id}: {r.title}** (saved {r.summary()['created_at']} UTC)\n\n{r.content}"}
+
+            search = (req.get("search") or "").strip()
+            if scope == "matching" and not search:
+                found: list[Report] = []
+            else:
+                found = store.find(
+                    author_id=author,
+                    thread_id=thread if scope in ("conversation", "last") else None,
+                    text=search if scope == "matching" else None,
+                    ids=(req.get("ids") or []) if scope == "ids" else None,
+                )
+            if scope == "last":
+                found = found[:1]
+        except Exception as exc:  # noqa: BLE001 - storage problems must not crash the chat
+            log.error("reports.failed action=%s error=%s", action, exc)
+            return {"answer": "The saved-reports library is temporarily unavailable. Nothing was changed."}
+
+        where = {"matching": f' mentioning "{search}"', "conversation": " from this conversation",
+                 "last": " from this conversation", "ids": " with those numbers"}.get(scope, "")
+        if action == "list":
+            if not found:
+                return {"answer": f"You have no saved reports{where}."}
+            return {"answer": f"Your saved reports{where} ({len(found)}):\n\n{_report_table(found)}\n\n"
+                              f"Say e.g. _open report {found[0].id}_ to read one."}
+
+        # action == "delete": stop here and let a human confirm the exact list.
+        if not found:
+            return {"answer": f"You have no saved reports{where}. Nothing was deleted."}
+        return {"pending_delete": [r.summary() for r in found]}
+
+    def route_after_reports(state: AgentState) -> str:
+        return "confirm_delete" if state.get("pending_delete") and not state.get("answer") else "finalize"
+
+    # -- confirm_delete (human in the loop) ---------------------------------
+    def confirm_delete(state: AgentState, config: RunnableConfig) -> dict:
+        pending = state["pending_delete"]
+        phrase = confirmation_phrase(len(pending))
+        # Pauses the graph. The caller shows the list to the user and resumes
+        # with Command(resume=<what the user typed>). On resume this node runs
+        # again from the top and interrupt() returns that text.
+        reply = interrupt({"type": "confirm_delete", "reports": pending, "phrase": phrase})
+        author, thread = state["user_id"], _thread_id(config)
+        ids = [r["id"] for r in pending]
+        if not isinstance(reply, str) or reply.strip().lower() != phrase:
+            log.info("report.delete_cancelled author=%s ids=%s", author, ids)
+            return {"answer": "Cancelled. No reports were deleted.", "pending_delete": []}
+        try:
+            # Exactly the confirmed ids - the search is never re-run.
+            n = deps.reports.delete(ids, author_id=author, thread_id=thread)  # type: ignore[union-attr]
+        except Exception as exc:  # noqa: BLE001
+            log.error("report.delete_failed author=%s ids=%s error=%s", author, ids, exc)
+            return {"answer": "Deleting failed and nothing was removed. Please try again later.", "pending_delete": []}
+        log.warning("report.deleted author=%s thread=%s ids=%s deleted=%s", author, thread, ids, n)
+        msg = f"Permanently deleted {n} report{'s' * (n != 1)}."
+        if n < len(ids):
+            msg += f" {len(ids) - n} had already been removed."
+        return {"answer": msg, "pending_delete": []}
 
     # -- execute -------------------------------------------------------------
     def execute(state: AgentState) -> dict:
@@ -313,7 +437,7 @@ def build_graph(deps: AgentDeps, checkpointer=None):
         return {"queries": queries, "repair_rounds": rounds, "llm_calls": _record_call(state, "repair", resp)}
 
     # -- answer --------------------------------------------------------------
-    def answer(state: AgentState) -> dict:
+    def answer(state: AgentState, config: RunnableConfig) -> dict:
         queries = state["queries"]
         good = [q for q in queries if _succeeded(q)]
         if not good:
@@ -376,7 +500,21 @@ def build_graph(deps: AgentDeps, checkpointer=None):
                 "answer": "The AI summary is temporarily unavailable; here are the figures I retrieved:\n\n"
                 + "\n\n".join(tables)
             }
-        return {"answer": resp.text, "llm_calls": _record_call(state, "answer", resp)}
+        out: dict = {"answer": resp.text, "llm_calls": _record_call(state, "answer", resp)}
+        if is_report and deps.reports is not None:
+            content, _ = scrub(resp.text)
+            try:
+                rid = deps.reports.save(
+                    author_id=state["user_id"], thread_id=_thread_id(config),
+                    title=_title_from(state["plan"].get("standalone_question") or state["question"]),
+                    question=state["question"], content=content,
+                    sql=[q.get("executed_sql") or q["sql"] for q in good],
+                )
+                out["saved_report_id"] = rid
+                log.info("report.saved id=%s author=%s (auto)", rid, state["user_id"])
+            except Exception as exc:  # noqa: BLE001 - the answer matters more than the save
+                log.error("report.autosave_failed %s", exc)
+        return out
 
     # -- finalize ------------------------------------------------------------
     def finalize(state: AgentState) -> dict:
@@ -387,7 +525,19 @@ def build_graph(deps: AgentDeps, checkpointer=None):
         if kinds:
             events.append("output_scrubbed:" + ",".join(kinds))
             log.warning("security.output_scrubbed user=%s kinds=%s", state["user_id"], kinds)
+        out: dict = {}
+        rid = state.get("saved_report_id")
+        if state.get("plan", {}).get("intent") == "analysis" and any(_succeeded(q) for q in state.get("queries", [])):
+            out["last_answer"] = {
+                "question": question_text,
+                "content": answer_text,
+                "sql": [q.get("executed_sql") or q["sql"] for q in state["queries"] if _succeeded(q)],
+                "report_id": rid,
+            }
+            if rid:
+                answer_text += f"\n\n_Saved as report #{rid}._"
         return {
+            **out,
             "answer": answer_text,
             "security_events": events,
             "history": [
@@ -400,6 +550,8 @@ def build_graph(deps: AgentDeps, checkpointer=None):
     g.add_node("guard", guard)
     g.add_node("plan", plan)
     g.add_node("respond", respond)
+    g.add_node("reports", reports)
+    g.add_node("confirm_delete", confirm_delete)
     g.add_node("execute", execute)
     g.add_node("repair", repair)
     g.add_node("answer", answer)
@@ -407,7 +559,11 @@ def build_graph(deps: AgentDeps, checkpointer=None):
 
     g.add_edge(START, "guard")
     g.add_conditional_edges("guard", route_after_guard, {"plan": "plan", "finalize": "finalize"})
-    g.add_conditional_edges("plan", route_after_plan, {"execute": "execute", "respond": "respond"})
+    g.add_conditional_edges("plan", route_after_plan,
+                            {"execute": "execute", "respond": "respond", "reports": "reports"})
+    g.add_conditional_edges("reports", route_after_reports,
+                            {"confirm_delete": "confirm_delete", "finalize": "finalize"})
+    g.add_edge("confirm_delete", "finalize")
     g.add_conditional_edges("execute", route_after_execute, {"repair": "repair", "answer": "answer"})
     g.add_edge("repair", "execute")
     g.add_edge("answer", "finalize")
@@ -427,4 +583,6 @@ def new_turn_input(user_id: str, question: str) -> dict:
         "answer": "",
         "llm_calls": [],
         "security_events": [],
+        "saved_report_id": None,
+        "pending_delete": [],
     }

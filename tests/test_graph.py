@@ -57,10 +57,10 @@ class FakeWarehouse:
 REVENUE = pd.DataFrame({"month": ["2026-10", "2026-11"], "revenue": [1000.0, 1200.0]})
 
 
-def make(llm_script, wh_responses):
+def make(llm_script, wh_responses, reports=None):
     llm, wh = FakeLLM(llm_script), FakeWarehouse(wh_responses)
     deps = AgentDeps(llm=llm, warehouse=wh, settings=get_settings(), schema_text="(schema)",
-                     users=load_users(), firewall=SQLFirewall(SCHEMA, get_settings()))
+                     users=load_users(), firewall=SQLFirewall(SCHEMA, get_settings()), reports=reports)
     return build_graph(deps, checkpointer=MemorySaver()), llm, wh
 
 

@@ -15,6 +15,24 @@ class PlannedQuery(BaseModel):
     sql: str = Field(description="A single BigQuery Standard SQL SELECT statement.")
 
 
+class ReportRequest(BaseModel):
+    """What the user wants done with saved reports (intent 'report_action')."""
+
+    action: Literal["save", "list", "show", "delete"] = Field(
+        description="save = store the previous answer; list = show saved reports; "
+        "show = open one report; delete = remove reports (the user confirms the exact list afterwards)."
+    )
+    scope: Literal["last", "conversation", "matching", "all", "ids"] = Field(
+        default="all",
+        description="Which reports: last = the most recent one in this conversation; conversation = all "
+        "made in this conversation; matching = those mentioning `search`; all = all of the user's "
+        "reports; ids = the report numbers in `ids`.",
+    )
+    search: str = Field(default="", description="Text the reports must mention (scope 'matching').")
+    ids: list[int] = Field(default_factory=list, description="Report numbers (scope 'ids' or action 'show').")
+    title: str = Field(default="", description="Title for action 'save', if the user gave one.")
+
+
 class Plan(BaseModel):
     intent: Intent
     standalone_question: str = Field(
@@ -30,6 +48,7 @@ class Plan(BaseModel):
     queries: list[PlannedQuery] = Field(
         default_factory=list, description="1-3 queries for 'analysis', otherwise empty."
     )
+    report: ReportRequest | None = Field(default=None, description="Only for intent 'report_action'.")
 
 
 class QueryFix(BaseModel):
@@ -83,6 +102,8 @@ class AgentState(TypedDict, total=False):
     # Conversation-level (persisted across turns by the checkpointer)
     user_id: str
     history: Annotated[list[dict], operator.add]
+    # Last data answer in this conversation, so "save that" has something to save.
+    last_answer: dict
 
     # Turn-level (reset by the caller at the start of each turn)
     question: str
@@ -92,3 +113,6 @@ class AgentState(TypedDict, total=False):
     answer: str
     llm_calls: list[LLMCall]
     security_events: list[str]
+    saved_report_id: int | None
+    # Reports awaiting the user's delete confirmation: [{id, title, created_at}]
+    pending_delete: list[dict]

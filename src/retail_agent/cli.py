@@ -25,6 +25,7 @@ from rich.table import Table
 from retail_agent import __version__
 from retail_agent.config import User, get_settings, load_persona, load_users
 from retail_agent.llm import LLMError
+from retail_agent.reports import ReportStore
 from retail_agent.tools.bigquery import BigQueryClient, QueryError
 
 console = Console()
@@ -37,6 +38,7 @@ class ChatSession:
         self.settings = get_settings()
         self.user = user
         self.bq = BigQueryClient(self.settings)
+        self.reports = ReportStore(self.settings.state_dir / "reports.db")
         self._graph = None
         self.thread_id = self._new_thread()
         self.last_turn: dict | None = None
@@ -48,6 +50,7 @@ class ChatSession:
             "/sql": (self.cmd_sql, "Show the queries behind the last answer"),
             "/schema": (self.cmd_schema, "Show available tables or one table: /schema [table]"),
             "/persona": (self.cmd_persona, "Show the active report persona"),
+            "/reports": (self.cmd_reports, "List your saved reports (ask in chat to open or delete)"),
             "/exit": (self.cmd_exit, "Leave the chat"),
         }
 
@@ -73,6 +76,7 @@ class ChatSession:
                 schema_text=schema_prompt(schema, self.settings),
                 users=load_users(self.settings),
                 firewall=SQLFirewall(schema, self.settings),
+                reports=self.reports,
             )
             self._graph = build_graph(deps, checkpointer=MemorySaver())
         return self._graph
@@ -144,6 +148,18 @@ class ChatSession:
         p = load_persona(self.settings)
         console.print(Panel(p.as_prompt(), title=f"persona v{p.version}"))
 
+    def cmd_reports(self, _: list[str]) -> None:
+        found = self.reports.find(author_id=self.user.user_id)
+        if not found:
+            console.print("You have no saved reports. Ask for a report, or say \"save that\" after an answer.")
+            return
+        t = Table(title=f"Saved reports of {self.user.display_name}")
+        for col in ("#", "title", "created (UTC)", "this conversation"):
+            t.add_column(col)
+        for r in found:
+            t.add_row(str(r.id), r.title, r.summary()["created_at"], "yes" if r.thread_id == self.thread_id else "")
+        console.print(t)
+
     def cmd_exit(self, _: list[str]) -> None:
         raise EOFError
 
@@ -168,10 +184,37 @@ class ChatSession:
         config = {"configurable": {"thread_id": self.thread_id}}
         with console.status("[cyan]Analysing...[/]", spinner="dots"):
             result = self.graph.invoke(new_turn_input(self.user.user_id, text), config)
+        # The graph pauses (interrupt) before any destructive action.
+        while result.get("__interrupt__"):
+            from langgraph.types import Command
+
+            reply = self._ask_confirmation(result["__interrupt__"][0].value)
+            with console.status("[cyan]Working...[/]", spinner="dots"):
+                result = self.graph.invoke(Command(resume=reply), config)
         self.last_turn = result
         console.print()
         console.print(Markdown(result.get("answer") or "_(no answer)_"))
         console.print(self._footer(result))
+
+    @staticmethod
+    def _ask_confirmation(request: dict) -> str:
+        """Show the exact reports that would be deleted and require the user to
+        type the confirmation phrase. Anything else - including Ctrl+C - cancels."""
+        if request.get("type") != "confirm_delete":
+            return ""
+        reports, phrase = request["reports"], request["phrase"]
+        t = Table(title=f"[bold red]{len(reports)} report{'s' * (len(reports) != 1)} will be permanently deleted[/]")
+        for col in ("#", "title", "created (UTC)"):
+            t.add_column(col)
+        for r in reports:
+            t.add_row(str(r["id"]), r["title"], r["created_at"])
+        console.print(t)
+        console.print("[red]This cannot be undone.[/] "
+                      f"Type [bold]{phrase}[/] to confirm; anything else cancels.")
+        try:
+            return _read_line("confirm > ")
+        except (EOFError, KeyboardInterrupt):
+            return ""
 
     @staticmethod
     def _footer(result: dict) -> str:
