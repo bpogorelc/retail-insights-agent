@@ -1,0 +1,313 @@
+# Golden bucket: analyst-approved Question -> SQL -> Report trios.
+#
+# The agent retrieves the closest trios for each question and shows them to
+# the planner as verified examples, so common questions are answered with the
+# SQL and business definitions the analytics team has signed off on.
+#
+# Fields
+#   id           unique, stable identifier (appears in traces)
+#   question     the canonical question
+#   paraphrases  other ways people ask it (improves retrieval)
+#   sql          approved BigQuery SQL. Never brand-filtered: per-user brand
+#                scoping is applied automatically at execution time.
+#   report       the approved answer structure. It holds no figures, because
+#                the data refreshes daily; figures always come from a live query.
+#   approved_by / approved_on   review trail
+#
+# Every trio is validated (SQL firewall + BigQuery dry run) by
+#   python -m retail_agent.golden validate
+# and by the offline test suite. New candidates come from positively rated
+# answers:  python -m retail_agent.golden candidates
+
+- id: monthly_revenue_trend
+  question: How has our monthly revenue developed over the last 12 months?
+  paraphrases:
+    - Show me the revenue trend by month
+    - Monthly sales for the past year
+  tags: [revenue, trend]
+  sql: |
+    SELECT FORMAT_DATE('%Y-%m', DATE(oi.created_at)) AS month,
+           ROUND(SUM(oi.sale_price), 2) AS revenue,
+           COUNT(DISTINCT oi.order_id) AS orders
+    FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+    WHERE oi.status NOT IN ('Cancelled', 'Returned')
+      AND DATE(oi.created_at) >= DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH), MONTH)
+      AND DATE(oi.created_at) < DATE_TRUNC(CURRENT_DATE(), MONTH)
+    GROUP BY month
+    ORDER BY month
+  report: |
+    Lead with the latest full month's revenue and its change vs the prior month
+    and vs the same month last year. Then a table of months. Call out the best
+    and worst month. Note that the current month is excluded because it is incomplete.
+  approved_by: analytics-team
+  approved_on: 2026-12-05
+
+- id: top_brands_revenue_ytd
+  question: Which brands generate the most revenue this year?
+  paraphrases:
+    - Top 10 brands by sales year to date
+    - Best selling brands this year
+  tags: [revenue, brand, ranking]
+  sql: |
+    SELECT p.brand,
+           ROUND(SUM(oi.sale_price), 2) AS revenue,
+           COUNT(DISTINCT oi.order_id) AS orders
+    FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+    JOIN `bigquery-public-data.thelook_ecommerce.products` p ON p.id = oi.product_id
+    WHERE oi.status NOT IN ('Cancelled', 'Returned')
+      AND EXTRACT(YEAR FROM oi.created_at) = EXTRACT(YEAR FROM CURRENT_DATE())
+    GROUP BY p.brand
+    ORDER BY revenue DESC
+    LIMIT 10
+  report: |
+    Name the top brand and its share of the top-10 revenue. Table of the ranking
+    with revenue and orders. Mention concentration (how much the top 3 contribute).
+  approved_by: analytics-team
+  approved_on: 2026-12-05
+
+- id: gross_margin_by_category
+  question: What is our gross margin by product category?
+  paraphrases:
+    - Which categories are the most profitable
+    - Margin per category over the last year
+  tags: [margin, category, profitability]
+  sql: |
+    SELECT p.category,
+           ROUND(SUM(oi.sale_price), 2) AS revenue,
+           ROUND(SUM(oi.sale_price - p.cost), 2) AS gross_margin,
+           ROUND(SAFE_DIVIDE(SUM(oi.sale_price - p.cost), SUM(oi.sale_price)) * 100, 1) AS margin_pct
+    FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+    JOIN `bigquery-public-data.thelook_ecommerce.products` p ON p.id = oi.product_id
+    WHERE oi.status NOT IN ('Cancelled', 'Returned')
+      AND DATE(oi.created_at) >= DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH)
+    GROUP BY p.category
+    ORDER BY gross_margin DESC
+  report: |
+    Distinguish absolute margin (largest contributors) from margin percentage
+    (most efficient categories); they are often different. Flag categories with
+    high revenue but low margin percentage as pricing or sourcing opportunities.
+  approved_by: analytics-team
+  approved_on: 2026-12-05
+
+- id: return_rate_by_category
+  question: Which product categories have the highest return rates?
+  paraphrases:
+    - Return rate per category
+    - What do customers send back most often
+  tags: [returns, category, quality]
+  sql: |
+    SELECT p.category,
+           COUNT(*) AS items_sold,
+           COUNTIF(oi.status = 'Returned') AS items_returned,
+           ROUND(SAFE_DIVIDE(COUNTIF(oi.status = 'Returned'), COUNT(*)) * 100, 1) AS return_rate_pct
+    FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+    JOIN `bigquery-public-data.thelook_ecommerce.products` p ON p.id = oi.product_id
+    WHERE oi.status != 'Cancelled'
+      AND DATE(oi.created_at) >= DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH)
+    GROUP BY p.category
+    ORDER BY return_rate_pct DESC
+  report: |
+    Give the overall return rate first, then the categories furthest above it.
+    Remind the reader that recent items may still be returned, so the latest
+    weeks understate returns.
+  approved_by: analytics-team
+  approved_on: 2026-12-05
+
+- id: revenue_by_traffic_source
+  question: How much revenue does each marketing channel bring in?
+  paraphrases:
+    - Revenue by traffic source
+    - Which acquisition channel is most valuable
+  tags: [revenue, marketing, traffic_source, customers]
+  sql: |
+    SELECT u.traffic_source,
+           COUNT(DISTINCT u.id) AS customer_count,
+           ROUND(SUM(oi.sale_price), 2) AS revenue,
+           ROUND(SAFE_DIVIDE(SUM(oi.sale_price), COUNT(DISTINCT u.id)), 2) AS revenue_per_customer
+    FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+    JOIN `bigquery-public-data.thelook_ecommerce.users` u ON u.id = oi.user_id
+    WHERE oi.status NOT IN ('Cancelled', 'Returned')
+      AND DATE(oi.created_at) >= DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH)
+    GROUP BY u.traffic_source
+    ORDER BY revenue DESC
+  report: |
+    Compare channels on both total revenue and revenue per customer; a small
+    channel with high value per customer is an investment candidate. Traffic
+    source is the customer's first acquisition channel, not last-click attribution.
+  approved_by: analytics-team
+  approved_on: 2026-12-05
+
+- id: revenue_by_country
+  question: Which countries generate the most revenue?
+  paraphrases:
+    - Sales by country
+    - Revenue per market
+  tags: [revenue, geography, customers]
+  sql: |
+    SELECT u.country,
+           COUNT(DISTINCT u.id) AS customer_count,
+           ROUND(SUM(oi.sale_price), 2) AS revenue
+    FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+    JOIN `bigquery-public-data.thelook_ecommerce.users` u ON u.id = oi.user_id
+    WHERE oi.status NOT IN ('Cancelled', 'Returned')
+      AND DATE(oi.created_at) >= DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH)
+    GROUP BY u.country
+    ORDER BY revenue DESC
+    LIMIT 15
+  report: |
+    Lead with the top market and its share. Table of countries. Countries with
+    very few customers are hidden for privacy; say so if the table looks short.
+  approved_by: analytics-team
+  approved_on: 2026-12-05
+
+- id: average_order_value_trend
+  question: How has the average order value changed month by month?
+  paraphrases:
+    - AOV trend
+    - Average basket size per month
+  tags: [aov, trend, orders]
+  sql: |
+    SELECT FORMAT_DATE('%Y-%m', DATE(oi.created_at)) AS month,
+           COUNT(DISTINCT oi.order_id) AS orders,
+           ROUND(SAFE_DIVIDE(SUM(oi.sale_price), COUNT(DISTINCT oi.order_id)), 2) AS avg_order_value
+    FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+    WHERE oi.status NOT IN ('Cancelled', 'Returned')
+      AND DATE(oi.created_at) >= DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH), MONTH)
+      AND DATE(oi.created_at) < DATE_TRUNC(CURRENT_DATE(), MONTH)
+    GROUP BY month
+    ORDER BY month
+  report: |
+    State the latest AOV and its direction. Separate the two drivers of revenue:
+    number of orders and value per order.
+  approved_by: analytics-team
+  approved_on: 2026-12-05
+
+- id: new_customers_by_month
+  question: How many new customers do we acquire each month?
+  paraphrases:
+    - Customer sign-ups per month
+    - New user growth
+  tags: [customers, acquisition, trend]
+  sql: |
+    SELECT FORMAT_DATE('%Y-%m', DATE(u.created_at)) AS month,
+           COUNT(DISTINCT u.id) AS new_customers
+    FROM `bigquery-public-data.thelook_ecommerce.users` u
+    WHERE DATE(u.created_at) >= DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH), MONTH)
+      AND DATE(u.created_at) < DATE_TRUNC(CURRENT_DATE(), MONTH)
+    GROUP BY month
+    ORDER BY month
+  report: |
+    Latest month's sign-ups and the 12-month trend. Sign-ups are registrations,
+    not necessarily buyers.
+  approved_by: analytics-team
+  approved_on: 2026-12-05
+
+- id: repeat_customer_rate
+  question: What share of our customers buy more than once?
+  paraphrases:
+    - Repeat purchase rate
+    - Customer retention, how many come back
+  tags: [customers, retention, loyalty]
+  sql: |
+    WITH per_customer AS (
+      SELECT oi.user_id, COUNT(DISTINCT oi.order_id) AS orders
+      FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+      WHERE oi.status NOT IN ('Cancelled', 'Returned')
+        AND DATE(oi.created_at) >= DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH)
+      GROUP BY oi.user_id
+    )
+    SELECT COUNT(*) AS customers,
+           COUNTIF(orders >= 2) AS repeat_customers,
+           ROUND(SAFE_DIVIDE(COUNTIF(orders >= 2), COUNT(*)) * 100, 1) AS repeat_rate_pct
+    FROM per_customer
+  report: |
+    One headline number (repeat rate) with the counts behind it. Window is the
+    last 12 months; customers who joined recently have had less time to return.
+  approved_by: analytics-team
+  approved_on: 2026-12-05
+
+- id: spend_by_age_band
+  question: How does spending differ across customer age groups?
+  paraphrases:
+    - Revenue by age band
+    - Which age group spends the most
+  tags: [customers, demographics, age]
+  sql: |
+    SELECT CASE
+             WHEN u.age < 18 THEN 'under 18'
+             WHEN u.age < 25 THEN '18-24'
+             WHEN u.age < 35 THEN '25-34'
+             WHEN u.age < 45 THEN '35-44'
+             WHEN u.age < 55 THEN '45-54'
+             ELSE '55+'
+           END AS age_band,
+           COUNT(DISTINCT u.id) AS customer_count,
+           ROUND(SUM(oi.sale_price), 2) AS revenue,
+           ROUND(SAFE_DIVIDE(SUM(oi.sale_price), COUNT(DISTINCT u.id)), 2) AS revenue_per_customer
+    FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+    JOIN `bigquery-public-data.thelook_ecommerce.users` u ON u.id = oi.user_id
+    WHERE oi.status NOT IN ('Cancelled', 'Returned')
+      AND DATE(oi.created_at) >= DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH)
+    GROUP BY age_band
+    ORDER BY age_band
+  report: |
+    Compare total revenue and revenue per customer by age band. Aggregated
+    only; no statements about individual customers.
+  approved_by: analytics-team
+  approved_on: 2026-12-05
+
+- id: department_yoy
+  question: How are the Men's and Women's departments doing compared with last year?
+  paraphrases:
+    - Year over year revenue by department
+    - Men vs Women sales growth
+  tags: [revenue, department, yoy]
+  sql: |
+    SELECT p.department,
+           EXTRACT(YEAR FROM oi.created_at) AS year,
+           ROUND(SUM(oi.sale_price), 2) AS revenue,
+           COUNT(DISTINCT oi.order_id) AS orders
+    FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+    JOIN `bigquery-public-data.thelook_ecommerce.products` p ON p.id = oi.product_id
+    WHERE oi.status NOT IN ('Cancelled', 'Returned')
+      AND EXTRACT(YEAR FROM oi.created_at) >= EXTRACT(YEAR FROM CURRENT_DATE()) - 1
+      AND EXTRACT(DAYOFYEAR FROM oi.created_at) <= EXTRACT(DAYOFYEAR FROM CURRENT_DATE())
+    GROUP BY p.department, year
+    ORDER BY p.department, year
+  report: |
+    Year-to-date vs the same period last year (like-for-like), growth % per
+    department, and which department drives total growth.
+  approved_by: analytics-team
+  approved_on: 2026-12-05
+
+- id: revenue_change_drivers
+  question: Why did revenue change last month?
+  paraphrases:
+    - What drove the drop in sales last month
+    - Explain the revenue change month over month
+  tags: [revenue, drivers, why, category]
+  sql: |
+    WITH m AS (
+      SELECT p.category,
+             SUM(IF(DATE_TRUNC(DATE(oi.created_at), MONTH) = DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH), oi.sale_price, 0)) AS last_month,
+             SUM(IF(DATE_TRUNC(DATE(oi.created_at), MONTH) = DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 2 MONTH), MONTH), oi.sale_price, 0)) AS prior_month
+      FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+      JOIN `bigquery-public-data.thelook_ecommerce.products` p ON p.id = oi.product_id
+      WHERE oi.status NOT IN ('Cancelled', 'Returned')
+        AND DATE(oi.created_at) >= DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 2 MONTH), MONTH)
+        AND DATE(oi.created_at) < DATE_TRUNC(CURRENT_DATE(), MONTH)
+      GROUP BY p.category
+    )
+    SELECT category,
+           ROUND(last_month, 2) AS last_month_revenue,
+           ROUND(prior_month, 2) AS prior_month_revenue,
+           ROUND(last_month - prior_month, 2) AS change,
+           ROUND(SAFE_DIVIDE(last_month - prior_month, prior_month) * 100, 1) AS change_pct
+    FROM m
+    ORDER BY change
+  report: |
+    Total change first, then the categories that explain most of it (largest
+    absolute changes, both directions). Label causes beyond the data as hypotheses
+    and suggest a follow-up breakdown (brand, traffic source, country).
+  approved_by: analytics-team
+  approved_on: 2026-12-05

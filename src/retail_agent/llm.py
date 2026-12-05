@@ -136,6 +136,32 @@ class GeminiClient:
     ) -> LLMResponse[T]:
         return self.router.generate(prompt, system=system, schema=schema, model=model)
 
+    def embed(self, texts: list[str] | tuple[str, ...]) -> list[list[float]]:
+        """One embedding per text. Rate-limited and circuit-broken like chat
+        calls, but never waits long: callers (golden-trio retrieval) have a
+        lexical fallback, so failing fast beats waiting."""
+        from google.genai import types
+
+        model = self.settings.llm.embedding_model
+        breaker = self.router.breaker(model)
+        if not breaker.allow():
+            raise LLMError(f"{model}: circuit open")
+        self.router.limiter.acquire(model, max_wait_s=2)
+        try:
+            # One Content per text: a plain list of strings is embedded as ONE
+            # multi-part input by multimodal embedding models.
+            resp = self._client.models.embed_content(
+                model=model, contents=[types.Content(parts=[types.Part(text=t)]) for t in texts]
+            )
+            vectors = [list(e.values) for e in resp.embeddings]
+            if len(vectors) != len(texts):
+                raise LLMError(f"expected {len(texts)} embeddings, got {len(vectors)}")
+        except Exception:
+            breaker.failure()
+            raise
+        breaker.success()
+        return vectors
+
 
 CallFn = Callable[[str, str, "str | None", "type[BaseModel] | None"], LLMResponse]
 

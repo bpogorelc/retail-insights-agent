@@ -7,7 +7,7 @@ from typing import Annotated, Literal, TypedDict
 
 from pydantic import BaseModel, Field
 
-Intent = Literal["analysis", "schema", "smalltalk", "report_action", "out_of_scope"]
+Intent = Literal["analysis", "schema", "smalltalk", "report_action", "preference", "out_of_scope"]
 
 
 class PlannedQuery(BaseModel):
@@ -49,6 +49,7 @@ class Plan(BaseModel):
         default_factory=list, description="1-3 queries for 'analysis', otherwise empty."
     )
     report: ReportRequest | None = Field(default=None, description="Only for intent 'report_action'.")
+    preference: str = Field(default="", description="Only for intent 'preference': the preference as one sentence.")
 
 
 class QueryFix(BaseModel):
@@ -131,5 +132,7 @@ class AgentState(TypedDict, total=False):
     pending_delete: list[dict]
     # Tokens and estimated cost of the turn: {tokens, llm_usd, bq_usd, cost_usd, bytes_scanned}
     usage: dict
+    # Golden trios retrieved for this turn: [{id, score, method}]
+    golden: list[dict]
     # [{node, ms}] in execution order, for traces
     node_timings: Annotated[list[dict], _timings]

@@ -90,6 +90,11 @@ class Settings:
     persona_file: Path
     users_file: Path
     golden_trios_dir: Path
+    golden_top_k: int = 2
+    golden_min_embedding_score: float = 0.68
+    golden_min_lexical_score: float = 0.30
+    memory_max_notes: int = 10
+    memory_max_note_chars: int = 200
     raw: dict[str, Any] = field(repr=False, default_factory=dict)
 
 
@@ -144,6 +149,11 @@ def get_settings() -> Settings:
         persona_file=p("persona_file"),
         users_file=p("users_file"),
         golden_trios_dir=p("golden_trios_dir"),
+        golden_top_k=int((cfg.get("golden") or {}).get("top_k", 2)),
+        golden_min_embedding_score=float((cfg.get("golden") or {}).get("min_embedding_score", 0.68)),
+        golden_min_lexical_score=float((cfg.get("golden") or {}).get("min_lexical_score", 0.30)),
+        memory_max_notes=int((cfg.get("memory") or {}).get("max_notes", 10)),
+        memory_max_note_chars=int((cfg.get("memory") or {}).get("max_note_chars", 200)),
         raw=cfg,
     )
 
@@ -182,6 +192,15 @@ def load_persona(settings: Settings | None = None) -> Persona:
     settings = settings or get_settings()
     try:
         data = _read_yaml(settings.persona_file)
+        from retail_agent.persona_gate import lint  # local import: avoids an import cycle
+
+        verdict = lint(data)
+        if not verdict.passed:
+            # Belt and braces: a file edited around the gate still can't take effect.
+            import logging
+
+            logging.getLogger(__name__).error("persona.rejected_at_load issues=%s", verdict.issues)
+            return DEFAULT_PERSONA
         return Persona(
             version=int(data.get("version", 0)),
             tone=str(data.get("tone", DEFAULT_PERSONA.tone)),

@@ -26,6 +26,7 @@ from rich.table import Table
 from retail_agent import __version__
 from retail_agent.config import User, get_settings, load_persona, load_users
 from retail_agent.llm import LLMError
+from retail_agent.memory import PreferenceStore
 from retail_agent.observability import (
     TraceIdFilter,
     TraceStore,
@@ -49,6 +50,8 @@ class ChatSession:
         self.bq = BigQueryClient(self.settings)
         self.reports = ReportStore(self.settings.state_dir / "reports.db")
         self.traces = TraceStore(self.settings.state_dir / "traces")
+        self.memory = PreferenceStore(self.settings.state_dir / "memory", self.settings.memory_max_notes,
+                                      self.settings.memory_max_note_chars)
         self.last_trace: dict | None = None
         self._graph = None
         self.thread_id = self._new_thread()
@@ -65,6 +68,8 @@ class ChatSession:
             "/trace": (self.cmd_trace, "Show how the last answer was produced: /trace [trace id]"),
             "/stats": (self.cmd_stats, "Usage, quality and cost metrics: /stats [days, default 7]"),
             "/rate": (self.cmd_rate, "Rate the last answer: /rate up|down [comment]"),
+            "/memory": (self.cmd_memory, "Show the preferences I remember for you"),
+            "/forget": (self.cmd_forget, "Forget a saved preference: /forget <number>"),
             "/exit": (self.cmd_exit, "Leave the chat"),
         }
 
@@ -78,19 +83,30 @@ class ChatSession:
             from langgraph.checkpoint.memory import MemorySaver
 
             from retail_agent.agent.graph import AgentDeps, build_graph
+            from retail_agent.golden import GoldenStore, load_trios
             from retail_agent.llm import GeminiClient
             from retail_agent.safety.sql_firewall import SQLFirewall
             from retail_agent.schema_context import load_schema, schema_prompt
 
             schema = load_schema(self.bq, self.settings)
+            llm = GeminiClient(self.settings)
+            golden = GoldenStore(
+                load_trios(self.settings.golden_trios_dir), embedder=llm.embed,
+                embedding_model=self.settings.llm.embedding_model,
+                cache_file=self.settings.state_dir / "golden_embeddings.json",
+                min_embedding_score=self.settings.golden_min_embedding_score,
+                min_lexical_score=self.settings.golden_min_lexical_score,
+            )
             deps = AgentDeps(
-                llm=GeminiClient(self.settings),
+                llm=llm,
                 warehouse=self.bq,
                 settings=self.settings,
                 schema_text=schema_prompt(schema, self.settings),
                 users=load_users(self.settings),
                 firewall=SQLFirewall(schema, self.settings),
                 reports=self.reports,
+                golden=golden,
+                memory=self.memory,
             )
             self._graph = build_graph(deps, checkpointer=MemorySaver())
         return self._graph
@@ -214,6 +230,8 @@ class ChatSession:
                           f"{(q.get('bytes_processed') or 0) / 1e6:.1f}", str(q.get("dry_run_ms") or ""),
                           str(q.get("execute_ms") or ""), q.get("error_kind") or "")
             console.print(t)
+        for g in tr.get("golden", []):
+            console.print(f"[green]golden example used: {g['id']} (similarity {g['score']}, {g['method']})[/]")
         for e in tr.get("security_events", []):
             console.print(f"[yellow]safety: {e}[/]")
 
@@ -246,6 +264,8 @@ class ChatSession:
             ("retries / fallbacks", f"{st['retries']} / {st['fallbacks']}"),
             ("safety events", fmt(st["safety_events"])),
             ("feedback", fmt(st["feedback"])),
+            ("golden example hit rate", f"{st['golden_hit_rate']:.0%} of analysis questions"),
+            ("golden examples used", fmt(st["golden_used"])),
         ]
         for k, v in rows:
             t.add_row(k, v)
@@ -268,6 +288,22 @@ class ChatSession:
         self.traces.feedback(trace_id=self.last_trace["trace_id"], user_id=self.user.user_id,
                              rating=args[0].lower(), comment=" ".join(args[1:]))
         console.print("Thanks - feedback recorded.")
+
+    def cmd_memory(self, _: list[str]) -> None:
+        notes = self.memory.notes(self.user.user_id)
+        if not notes:
+            console.print('No saved preferences. Say e.g. "remember that I prefer short answers with a table".')
+            return
+        for n in notes:
+            console.print(f"  [bold]{n.id}.[/] {n.text} [dim]({n.created_at[:10]})[/]")
+        console.print("[dim]/forget <number> removes one.[/]")
+
+    def cmd_forget(self, args: list[str]) -> None:
+        if not args or not args[0].isdigit():
+            console.print("Usage: /forget <number> (see /memory)")
+            return
+        ok = self.memory.forget(self.user.user_id, int(args[0]))
+        console.print("Forgotten." if ok else "No preference with that number.")
 
     def cmd_exit(self, _: list[str]) -> None:
         raise EOFError

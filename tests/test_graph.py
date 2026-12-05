@@ -25,7 +25,7 @@ class FakeLLM:
         self.calls = []
 
     def generate(self, prompt, *, system=None, schema=None, model=None):
-        self.calls.append({"prompt": prompt, "schema": schema, "model": model})
+        self.calls.append({"prompt": prompt, "system": system, "schema": schema, "model": model})
         item = self.script.pop(0)
         if isinstance(item, Exception):
             raise item

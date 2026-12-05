@@ -125,6 +125,7 @@ def build_trace(result: dict, *, trace_id: str, user_id: str, thread_id: str, qu
         "llm_calls": result.get("llm_calls", []),
         "queries": queries,
         "repair_rounds": result.get("repair_rounds", 0),
+        "golden": result.get("golden", []),
         "security_events": result.get("security_events", []),
         "usage": result.get("usage", {}),
         "saved_report_id": result.get("saved_report_id"),
@@ -232,4 +233,6 @@ def compute_stats(records: Iterable[dict]) -> dict:
         "fallbacks": sum(c.get("fallbacks", 0) for c in calls),
         "safety_events": dict(Counter(e.split(":", 1)[0] for t in turns for e in t.get("security_events", []))),
         "feedback": dict(Counter(f.get("rating") for f in feedback)),
+        "golden_hit_rate": share(sum(1 for t in analysis if t.get("golden")), len(analysis)),
+        "golden_used": dict(Counter(g["id"] for t in turns for g in t.get("golden", []))),
     }

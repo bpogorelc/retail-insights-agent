@@ -56,7 +56,9 @@ from langgraph.types import interrupt
 from retail_agent.agent import prompts
 from retail_agent.agent.models import AgentState, LLMCall, Plan, QueryRecord, Repair
 from retail_agent.config import Settings, User, load_persona
+from retail_agent.golden import GoldenStore, examples_block, report_guidance
 from retail_agent.llm import ChatModel, LLMError, LLMResponse
+from retail_agent.memory import PreferenceStore
 from retail_agent.reports import Report, ReportStore
 from retail_agent.safety.input_guard import check_input
 from retail_agent.safety.pii import scrub
@@ -86,6 +88,8 @@ class AgentDeps:
     users: dict[str, User]
     firewall: SQLFirewall
     reports: ReportStore | None = None
+    golden: GoldenStore | None = None
+    memory: PreferenceStore | None = None
 
     def user(self, user_id: str) -> User:
         # Unknown identities get no data access at all (fail closed).
@@ -204,6 +208,17 @@ def _succeeded(q: QueryRecord) -> bool:
     return q["status"] in ("ok", "empty_ok")
 
 
+def _retrieval_query(state: AgentState) -> str:
+    """The question, plus the previous user message for short follow-ups
+    ("and for women?") whose meaning depends on the conversation."""
+    q = state["question"]
+    if len(q.split()) < 6:
+        prev = [m["content"] for m in state.get("history", []) if m["role"] == "user"]
+        if prev:
+            q = f"{prev[-1]} {q}"
+    return q
+
+
 def _thread_id(config: RunnableConfig | None) -> str:
     return str(((config or {}).get("configurable") or {}).get("thread_id", "default"))
 
@@ -267,12 +282,29 @@ def build_graph(deps: AgentDeps, checkpointer=None):
         return "finalize" if state.get("plan", {}).get("intent") == "blocked" else "plan"
 
     # -- plan ---------------------------------------------------------------
+    def preferences_text(user_id: str) -> str:
+        if deps.memory is None:
+            return "(none)"
+        try:
+            return deps.memory.prompt_block(user_id)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("memory.unavailable %s", exc)
+            return "(none)"
+
     def plan(state: AgentState) -> dict:
         user = deps.user(state["user_id"])
+        matches = []
+        if deps.golden is not None:
+            matches = deps.golden.search(_retrieval_query(state), k=settings.golden_top_k)
+        golden = [{"id": m.trio.id, "score": m.score, "method": m.method} for m in matches]
+        if golden:
+            log.info("golden.matched %s", ",".join(f"{g['id']}:{g['score']}" for g in golden))
         prompt = prompts.PLANNER_USER.format(
             today=_today(),
             user_name=user.display_name,
             access=_access_text(user),
+            preferences=preferences_text(user.user_id),
+            examples=examples_block(matches),
             history=_format_history(state.get("history", [])),
             question=state["question"],
         )
@@ -286,6 +318,7 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             log.error("plan.failed %s", exc)
             return {
                 "plan": {"intent": "error"},
+                "golden": golden,
                 "answer": "The AI service is temporarily unavailable. Please try again in a minute.",
             }
 
@@ -298,7 +331,8 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             # Model said "analysis" but wrote no SQL - treat as a direct reply.
             p.intent = "smalltalk"
             p.reply = p.reply or "Could you rephrase that as a question about sales, products, orders or customers?"
-        return {"plan": p.model_dump(), "queries": queries, "llm_calls": _record_call(state, "plan", resp, settings)}
+        return {"plan": p.model_dump(), "queries": queries, "golden": golden,
+                "llm_calls": _record_call(state, "plan", resp, settings)}
 
     def route_after_plan(state: AgentState) -> str:
         intent = state["plan"].get("intent")
@@ -306,6 +340,8 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             return "execute"
         if intent == "report_action" and state["plan"].get("report"):
             return "reports"
+        if intent == "preference" and state["plan"].get("preference"):
+            return "remember"
         return "respond"
 
     # -- respond (no data needed) --------------------------------------------
@@ -315,6 +351,20 @@ def build_graph(deps: AgentDeps, checkpointer=None):
         p = state["plan"]
         reply = p.get("reply") or "I can help with questions about sales, products, orders and customers."
         return {"answer": reply}
+
+    # -- remember (user preference memory) -----------------------------------
+    def remember(state: AgentState) -> dict:
+        if deps.memory is None:
+            return {"answer": "Saving preferences is not enabled in this deployment."}
+        try:
+            note, message = deps.memory.add(state["user_id"], state["plan"]["preference"])
+        except Exception as exc:  # noqa: BLE001
+            log.error("memory.add_failed %s", exc)
+            return {"answer": "I couldn't save that preference right now. Please try again later."}
+        events = list(state.get("security_events", []))
+        if note is None and "access, privacy" in message:
+            events.append("memory_rejected")
+        return {"answer": message, "security_events": events}
 
     # -- reports (save / list / show / resolve what to delete) ---------------
     def reports(state: AgentState, config: RunnableConfig) -> dict:
@@ -548,10 +598,20 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             }
 
         is_report = state["plan"].get("response_format") == "report"
+        format_rules = prompts.REPORT_FORMAT_RULES if is_report else ""
+        if is_report and deps.golden is not None and state.get("golden"):
+            by_id = {t.id: t for t in deps.golden.trios}
+            from retail_agent.golden import Match
+
+            guidance = report_guidance([Match(by_id[g["id"]], g["score"], g["method"])
+                                        for g in state["golden"] if g["id"] in by_id])
+            if guidance:
+                format_rules += "\n- Approved structure for similar reports (apply what fits):\n" + guidance
         system = prompts.ANSWER_SYSTEM.format(
             persona=load_persona(settings).as_prompt(),
             access=_access_text(deps.user(state["user_id"])),
-            format_rules=prompts.REPORT_FORMAT_RULES if is_report else "",
+            preferences=preferences_text(state["user_id"]),
+            format_rules=format_rules,
         )
         try:
             resp = deps.llm.generate(
@@ -621,6 +681,7 @@ def build_graph(deps: AgentDeps, checkpointer=None):
     g.add_node("plan", _timed("plan", plan))
     g.add_node("respond", _timed("respond", respond))
     g.add_node("reports", _timed("reports", reports))
+    g.add_node("remember", _timed("remember", remember))
     g.add_node("confirm_delete", _timed("confirm_delete", confirm_delete))
     g.add_node("execute", _timed("execute", execute))
     g.add_node("repair", _timed("repair", repair))
@@ -630,7 +691,8 @@ def build_graph(deps: AgentDeps, checkpointer=None):
     g.add_edge(START, "guard")
     g.add_conditional_edges("guard", route_after_guard, {"plan": "plan", "finalize": "finalize"})
     g.add_conditional_edges("plan", route_after_plan,
-                            {"execute": "execute", "respond": "respond", "reports": "reports"})
+                            {"execute": "execute", "respond": "respond", "reports": "reports",
+                             "remember": "remember"})
     g.add_conditional_edges("reports", route_after_reports,
                             {"confirm_delete": "confirm_delete", "finalize": "finalize"})
     g.add_edge("confirm_delete", "finalize")
@@ -638,6 +700,7 @@ def build_graph(deps: AgentDeps, checkpointer=None):
     g.add_edge("repair", "execute")
     g.add_edge("answer", "finalize")
     g.add_edge("respond", "finalize")
+    g.add_edge("remember", "finalize")
     g.add_edge("finalize", END)
     return g.compile(checkpointer=checkpointer)
 
@@ -657,4 +720,5 @@ def new_turn_input(user_id: str, question: str) -> dict:
         "pending_delete": [],
         "usage": {},
         "node_timings": None,  # reset
+        "golden": [],
     }

@@ -94,6 +94,17 @@ budget:
   max_cost_usd_per_question: 1.00
   bigquery_usd_per_tib: 6.25   # on-demand query pricing
 
+golden:
+  # Retrieval of analyst-approved Question -> SQL -> Report trios (data/golden_trios).
+  top_k: 2                      # trios shown to the planner per question
+  min_embedding_score: 0.68     # cosine; related questions score ~0.70-0.85, unrelated ~0.5
+  min_lexical_score: 0.30       # fallback when the embedding API is unavailable
+
+memory:
+  # Per-user preferences ("remember that I prefer tables"), injected into prompts.
+  max_notes: 10
+  max_note_chars: 200
+
 paths:
   state_dir: var          # reports DB, traces, user memory
   persona_file: config/persona.yaml
