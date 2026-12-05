@@ -9,7 +9,13 @@
                       |                     +--(done)--> answer --> finalize -> END
                       +--(report_action)--> reports --(delete)--> confirm_delete --> finalize
                       |                        +--(save/list/show)------------------> finalize
+                      +--(preference)----------------> remember --> finalize
                       +--(anything else)-------------> respond --> finalize -> END
+
+Golden bucket and user memory (see retail_agent.golden / retail_agent.memory):
+`plan` retrieves the closest analyst-approved trios and the user's saved
+preferences and adds both to the planner prompt; `answer` adds the
+preferences and, for reports, the approved report structure.
 
 Saved reports (see retail_agent.reports): generated reports are saved
 automatically, tagged with the author and the conversation. Deleting is a hard

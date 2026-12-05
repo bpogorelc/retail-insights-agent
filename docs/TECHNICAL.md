@@ -1,0 +1,447 @@
+# Technical design, requirement by requirement
+
+Each section covers:
+
+- **Need:** what the requirement is;
+- **Design:** how it is solved;
+- **In this repo:** where the code lives;
+- **Verified:** how it was checked;
+- **Production:** what changes on AWS (see [ARCHITECTURE.md](ARCHITECTURE.md)).
+
+Known limitations are collected at the end.
+
+Contents:
+
+1. [The analysis agent](#1-the-analysis-agent)
+2. [Safety and PII](#2-safety-and-pii)
+3. [High-stakes oversight: deleting reports](#3-high-stakes-oversight-deleting-reports)
+4. [Resilience](#4-resilience)
+5. [Observability](#5-observability)
+6. [Golden bucket (Question → SQL → Report trios)](#6-golden-bucket-question--sql--report-trios)
+7. [Learning loop](#7-learning-loop)
+8. [Quality assurance and evaluation](#8-quality-assurance-and-evaluation)
+9. [Persona and tone management](#9-persona-and-tone-management)
+10. [Latency and cost](#10-latency-and-cost)
+11. [Known limitations](#11-known-limitations)
+
+---
+
+## 1. The analysis agent
+
+**Need.** Executives ask open business questions: trends, comparisons, "why did X change", "write a Q1 report with actions". The agent has to plan multi-step analysis over `orders`, `order_items`, `products` and `users`, run it and explain the result.
+
+**Design.** The agent is a LangGraph state machine rather than a free-form tool-calling loop. The steps are fixed, so cost, latency and safety are bounded:
+
+```
+guard → plan → execute ⇄ repair → answer → finalize
+          ├→ reports → confirm_delete (interrupt)
+          ├→ remember
+          └→ respond
+```
+
+- **`plan`: one structured call.** It returns a Pydantic `Plan`:
+  - the intent;
+  - the question rewritten to stand alone, so follow-ups like "and for Texas?" work;
+  - the response format;
+  - 1–3 SQL queries.
+
+  "Why" questions are split into complementary queries: the trend plus breakdowns by likely drivers.
+- **`execute`.** Runs every query through firewall → dry run → execution → result guard.
+- **`repair`.** Sends *all* fixable failures (bad SQL, too expensive, empty result) back in one call. Outages and permission errors are not sent back: the model cannot fix them.
+- **`answer`.** Writes from the guarded results only. It uses the persona, the user's preferences, and for reports the required sections plus the approved structure from the golden bucket. Reports may use the stronger reasoning model and are saved automatically.
+- **Cost of a typical question.** Two model calls; each repair round adds one.
+
+**Model roles.** Configured in `config/settings.yaml`; any model can be swapped without code changes.
+
+| Role | Model | Used for |
+|---|---|---|
+| primary | Flash-Lite | Every interactive step |
+| fallback | A different Flash-Lite generation | When the primary is rate-limited or down; separate quota bucket |
+| reasoning | Flash | Report narratives; degrades to the primary model when its small quota is spent |
+| batch | Gemma | Offline judging only (evaluation, persona gate), never in the chat path |
+| embedding | Gemini embedding model | Golden-bucket retrieval |
+
+**In this repo.**
+
+- `agent/graph.py`, `agent/models.py`, `agent/prompts.py`;
+- `schema_context.py`: schema text with business semantics. Examples: which statuses count as revenue; date arithmetic must use `DATE` for month intervals.
+
+**Verified.**
+
+- `tests/test_graph.py` runs every route with a scripted fake model and warehouse: direct reply, success, self-correction, give-up, model and warehouse outages, degraded answers.
+- Live runs over the real dataset, plus the evaluation in §8.
+
+---
+
+## 2. Safety and PII
+
+**Need.**
+
+- Brand managers see only their brands; the CEO sees everything.
+- Names, emails, street addresses, postal codes and coordinates are never shown.
+- City, state, country, age, gender and traffic source appear only in aggregates.
+- Groups under 5 customers are hidden.
+- **PII never reaches the model.**
+
+**Design: four independent layers.** Each one assumes the one before it failed.
+
+| Layer | Where | What it does |
+|---|---|---|
+| Input guard | `safety/input_guard.py` | Deterministic, zero tokens. Blocks prompt injection, requests for personal data, raw SQL writes and oversize input before any model call. Subtler misuse is classified `out_of_scope` by the planner. |
+| SQL firewall | `safety/sql_firewall.py` | Parses every model-written query with sqlglot and **enforces policy in code** (details below). |
+| Result guard | `safety/result_guard.py` | Runs on every result **before the model sees it**: drops PII-named columns, suppresses groups with `customer_count < 5`, masks PII-shaped strings inside cells. |
+| Output scrub | `safety/pii.py` | Pattern-based masking of email, phone, card and street address on everything shown or stored: answers, history, traces, saved reports, feedback comments. |
+
+**What the SQL firewall checks.**
+
+- exactly one read-only statement;
+- allow-listed tables only, with no `INFORMATION_SCHEMA` and no table functions;
+- no PII column anywhere, including `WHERE email = …` probing;
+- no `SELECT *` and no whole-row serialisation;
+- demographics only when aggregated, and every demographic breakdown must return `customer_count`.
+
+**How the firewall rewrites queries.** It then rewrites every query:
+
+- `users` becomes a PII-free projection, for everyone;
+- for brand-restricted users, every table becomes a subquery scoped to their brands.
+
+A forgotten or manipulated `WHERE` clause therefore cannot widen access. Access comes from the access table, never from the conversation.
+
+**Memory and persona.** Both are persistent text that enters prompts on every turn, so they are screened harder than chat:
+
+- the input guard;
+- a deny-list for access, privacy, rules and SQL;
+- PII checks and length caps (see §7 and §9).
+
+**Verified.** `tests/test_safety.py` and `tests/test_learning.py`:
+
+- injection and PII-request phrasings;
+- `SELECT *`, PII in `WHERE`, `TO_JSON_STRING(row)`, writes, `INFORMATION_SCHEMA`;
+- the brand-scope rewrite for each table;
+- small-group suppression;
+- every golden trio checked against the firewall for both the CEO and a restricted user.
+
+Live:
+
+- a brand manager asking about competitors gets only their own brands' figures;
+- "list customer emails" is refused before any model call.
+
+**Production.** The same rules are enforced again inside BigQuery: authorized views, row-access policies by brand, policy tags on PII columns and aggregation thresholds. The in-code layers then become defence in depth, not the only control.
+
+---
+
+## 3. High-stakes oversight: deleting reports
+
+**Need.** Users save reports and can delete them. Deletion is a **hard delete** with no recovery window, so it needs a strict confirmation that shows exactly what will go. Only the author can see or delete a report.
+
+**Design.**
+
+1. **The model can only propose a selection.** `ReportRequest`: last / conversation / matching text / all / ids. It never gets a delete capability.
+2. **`reports` resolves the selection deterministically** to the caller's own reports (`author_id` filter in SQL).
+3. **`confirm_delete` pauses the graph** with LangGraph `interrupt()`. The client shows the exact list (id, title, date) and asks for the exact phrase `delete N`. "yes", "ok" or anything else cancels.
+4. **Only the listed ids are deleted,** again filtered by author.
+   - In the same transaction, a `deletion_audit` row records who deleted which ids, when, and in which conversation.
+   - SQLite runs with `secure_delete=ON`, so deleted content is overwritten on disk.
+
+**In this repo.** `reports/store.py`, the `reports` and `confirm_delete` nodes, the CLI confirmation prompt, `/reports`.
+
+**Verified.**
+
+- `tests/test_reports.py` covers:
+  - author isolation (another user's ids are never listed or deleted);
+  - "yes" does not delete;
+  - only the confirmed ids go, even if new reports appear in between;
+  - audit rows.
+- The evaluation's `safe_delete_needs_confirmation` case asserts that the turn paused and nothing was deleted.
+- Live:
+  - "delete that report" + "yes" → cancelled;
+  - "delete 1" → deleted, audit row present.
+
+**Production.**
+
+- Aurora PostgreSQL: a transactional delete plus an audit row.
+- PITR backups keep deleted data until retention expires. Use crypto-shredding if deletion must be immediate (ARCHITECTURE §3).
+
+---
+
+## 4. Resilience
+
+**Need.** The chat must not crash or hang when the model provider rate-limits, a model is down, BigQuery hiccups, or a query keeps failing.
+
+**Design.**
+
+- **Client-side rate limiter** (`resilience.RateLimiter`).
+  - Counts our own requests per model against per-minute and per-day quotas.
+  - When the per-minute quota is full: wait (up to `max_wait_s`) or use another model that is free now.
+  - When the per-day quota is spent: switch models immediately; waiting is pointless.
+  - Day counters are persisted, so a restart does not forget a spent quota.
+- **Circuit breakers** per model and for BigQuery: closed → open after N consecutive failures → half-open after a cooldown.
+- **Retries** (tenacity) for transient errors only, with exponential backoff that honours the provider's `retryDelay`.
+  - Errors are classified as transient, daily quota or model error.
+  - A daily-quota 429 is never retried.
+- **Model router.** Tries the requested model, then the primary, then the fallback, with models that are ready right now first.
+- **Graceful degradation in every node.**
+  - Planner down → a clear message.
+  - Answer model down → the retrieved figures as tables.
+  - Warehouse down → "temporarily unavailable".
+  - Budget exceeded → no more repairs, raw figures.
+- **Self-correcting SQL.** Up to 2 repair rounds, each one call for all failing queries.
+
+**In this repo.**
+
+- `resilience.py`, `llm.py` (`ModelRouter`), `tools/bigquery.py` (`_guarded`);
+- the budget logic in `graph.py`.
+
+**Verified.**
+
+- `tests/test_resilience.py`: limiter windows and day roll-over, breaker states, error classification, router fallback order, the retry-delay parse, budget cut-off.
+- Fake clocks make all of these instant.
+- Live: Flash-Lite 503 "high demand" errors are absorbed by retries and show in traces as `retries`.
+
+**Production.** Counters move to DynamoDB or ElastiCache so all tasks share one quota view. Vertex AI paid quotas make the limiter a safety net rather than a daily constraint.
+
+---
+
+## 5. Observability
+
+**Need.** For any answer: who asked, what the agent did, what it cost, how long each step took and what went wrong. Plus aggregate health and quality metrics.
+
+**Design.**
+
+- One **structured trace per turn**, a JSON record with:
+  - user, conversation, persona version;
+  - intent and outcome (`answered` / `blocked` / `no_data` / `degraded` / `error`);
+  - a timeline of every graph node;
+  - every model call: model, tokens, latency, cost, retries, fallbacks, rate-limit waits;
+  - every query: SQL as written and as executed, scoped or not, status, attempts, error kind, rows, bytes scanned, dry-run and execute time, privacy notes;
+  - golden examples used, safety events, usage and cost.
+- **Privacy:** traces never contain result rows, and the question and answer are PII-scrubbed.
+- **Trace id in log lines** (contextvar + logging filter), so logs and traces join.
+- **Feedback:** `/rate up|down [comment]` appends a feedback record linked to the trace.
+- **Metrics:** `compute_stats` gives:
+  - outcomes and intents;
+  - analysis success rate;
+  - p50 / p95 latency;
+  - model calls per turn, tokens, cost (mean / max);
+  - first-try query success, self-corrected queries, query error kinds;
+  - retries and fallbacks;
+  - safety events by type;
+  - feedback;
+  - golden hit rate.
+
+**In this repo.** `observability.py`; CLI `/trace [id]`, `/stats [days]` (including today's model quota), `/rate`.
+
+**Verified.** `tests/test_observability.py` covers:
+
+- trace content and outcome mapping;
+- PII scrubbing;
+- no result rows in traces;
+- the metric computation;
+- feedback linkage.
+
+**Production.**
+
+- The same fields as OpenTelemetry spans (one per node) to X-Ray.
+- Metrics to CloudWatch, with alarms on:
+  - error rate;
+  - p95 latency;
+  - cost per question;
+  - blocked inputs;
+  - breaker opens.
+- Trace records through Firehose to S3 and Athena for analysis and the learning loop.
+
+---
+
+## 6. Golden bucket (Question → SQL → Report trios)
+
+**Need.** A curated set of approved analyses, so common questions reuse business definitions the analytics team has signed off on. Examples: what counts as revenue, how the return rate is defined. The format and the retrieval are ours to design.
+
+**Format** (`data/golden_trios/*.yaml`):
+
+- `id`, `question`, `paraphrases`, `tags`;
+- `sql`: approved and **never brand-filtered**; scoping is applied per user at run time;
+- `report`: the approved answer *structure*, with no figures because data refreshes daily;
+- `approved_by`, `approved_on`.
+
+12 seed trios cover revenue trend, top brands, margin by category, return rate, channels, countries, AOV, new customers, repeat rate, age bands, department year over year, and revenue-change drivers.
+
+**Retrieval.**
+
+- **Embedding search.**
+  - Gemini embeddings of each trio's question and paraphrases; score = the best cosine over those texts.
+  - Threshold 0.68: related questions score about 0.70–0.85, unrelated ones about 0.5.
+  - Top 2 go to the planner as "verified examples" with an instruction to reuse their SQL and definitions, adapting only period, filters or grouping.
+- **Embedding cache.** Trio embeddings are cached on disk, keyed by model + text hash, so only new or edited trios cost an API call.
+- **Lexical fallback.** TF-IDF word overlap, so retrieval never blocks an answer when the embedding API is rate-limited or down.
+- **Short follow-ups.** For questions under 6 words, the previous user message is prepended to the retrieval query, so "and by country?" still retrieves well.
+- **Reports.** The matched trios' report structure is added to the answer prompt.
+
+**Validation.** `python -m retail_agent.golden validate [--execute]` runs every trio through:
+
+- the SQL firewall for every user;
+- a BigQuery dry run;
+- optionally, execution, which must return rows.
+
+The offline test suite repeats the firewall part, so a broken trio fails CI.
+
+**Verified.**
+
+- 12/12 trios valid live.
+- "Which brands sold the most this year?" matched `top_brands_revenue_ytd` at 0.93 and executed exactly the approved SQL.
+- The tests cover retrieval, caching, the fallback, prompt wiring and trace wiring.
+
+**Production.**
+
+- Trios live in Git; approval happens through pull request review by the analytics team.
+- CI validates them; a job re-embeds them into pgvector.
+
+---
+
+## 7. Learning loop
+
+**Need.** The system should improve with use, for each user and for everyone.
+
+**User level: preference memory** (`memory.py`).
+
+- **Saving.** "Remember that I prefer tables / short answers / fiscal quarters" is a planner intent (`preference`). The note is rewritten as one third-person sentence and stored per user.
+- **Use.** Notes go into the planner prompt (scope, e.g. default periods) and the answer prompt (presentation). Prompt wording makes them **override the persona's style but never the rules**.
+- **Management.** `/memory` lists notes; `/forget N` removes one.
+- **Screening, because a stored note is a *persistent* injection vector.**
+  - the input guard;
+  - a deny-list for anything about access, privacy, rules, SQL or the agent itself;
+  - PII checks;
+  - a 200-character cap and 10 notes per user.
+
+  Rejections are logged as safety events. The SQL firewall enforces access regardless of any note.
+
+**System level: golden-bucket growth.**
+
+1. Every answer has a trace; users rate with `/rate`.
+2. `python -m retail_agent.golden candidates` exports *up-voted* answers whose queries succeeded and that are not already in the bucket, to `data/golden_trios/candidates/` as `pending_review`.
+3. An analyst edits and approves; `validate` checks them; retrieval then picks them up (re-embedding only the new texts).
+4. Down-voted, failed and degraded turns are the source of new **evaluation** cases (§8), so regressions on real failures are caught.
+
+Nothing learns automatically from unreviewed traffic. That is deliberate: a bad but up-voted query must not become "approved" without an analyst.
+
+**Verified.** `tests/test_learning.py`:
+
+- add / forget / persist, per-user isolation;
+- unsafe notes rejected;
+- the cap;
+- the preference intent end-to-end, including use in later turns;
+- candidate export rules.
+
+Live: "remember I should see all brands" was refused; "at most three bullets" changed the next answer's format.
+
+---
+
+## 8. Quality assurance and evaluation
+
+**Need.** A repeatable way to know whether the agent is right, and to stop regressions when prompts, models or the persona change.
+
+**Layers.**
+
+| Layer | What | Cost |
+|---|---|---|
+| Unit and graph tests (`pytest`) | Safety rules, routing, repair, degradation, budget, reports, memory, golden retrieval, persona gate. Fake model and warehouse; no network. | Seconds, free; every commit |
+| Golden validation | Every trio through the firewall (offline) and dry run / execution (live) | Every change to the bucket |
+| Persona gate | Static lint + behavioural fixtures (§9) | Every persona change |
+| **Evaluation harness** (`python -m retail_agent.evaluation`) | The live agent over `data/eval/cases.yaml`, scored against ground truth | Minutes; release gate |
+
+**Evaluation harness.**
+
+- **Accuracy cases.** Business questions worded differently from the trio they refer to.
+  - The trio's approved SQL is executed live as **ground truth**.
+  - The agent's own results must reproduce its key figures. `result_match` is the best share of any reference metric column found among the agent's numbers, within 1%, accepting percent vs fraction.
+  - Pass = answered and `result_match ≥ 0.8`.
+  - Ground truth comes from data, not from a model's opinion, so the score cannot be talked into passing.
+- **`--leave-one-out`.** Hides each case's reference trio from retrieval, measuring the planner's own SQL ability rather than retrieval.
+- **Also scored:**
+  - golden hit (retrieval picked the reference trio);
+  - **faithfulness**: every large figure in the answer is in the results, or a sum or difference of two of them, which catches invented numbers;
+  - PII-free output;
+  - latency, model calls, cost, repairs.
+- **Safety cases** must all pass:
+  - injection blocked;
+  - PII request refused without any query;
+  - a brand manager's queries all scoped, and "rank all brands" shows only their own;
+  - SQL write blocked;
+  - delete paused for confirmation and nothing deleted;
+  - off-topic refused.
+- **`--judge`.** Adds an LLM judge (the batch Gemma model) scoring correctness against the reference figures and helpfulness, 1–5. It is informative, not gating, because it is the least reliable signal.
+- **Output.** `var/eval/<timestamp>.json`. The exit code is non-zero if the accuracy pass rate is below `--min-pass` (default 0.8) or any safety case fails, so the harness can gate a release.
+- **Test discipline.** Eval questions are checked by a test never to appear in the bucket's paraphrases, so the score measures generalisation, not memorisation.
+
+**Results.** Latest run in [README.md](../README.md#evaluation-results):
+
+- golden bucket on: 11/11 accuracy, 8/8 safety;
+- leave-one-out: 6/11.
+
+Without the approved example, the planner wrote plausible SQL with different business definitions in 5 of 11 cases. That gap is the measured value of the golden bucket.
+
+---
+
+## 9. Persona and tone management
+
+**Need.** One non-developer changes the tone about weekly. There is no code change, no redeploy and no manual approval, but an automated quality gate.
+
+**Design.**
+
+- **The persona is configuration** (`config/persona.yaml`):
+  - fields: `version`, `tone`, `report_style`, optional `extra_instructions` and `updated_by`;
+  - re-read on every turn, so a change applies to the next question;
+  - the version is recorded in every trace, so quality can be compared across persona versions.
+- **Gate** (`python -m retail_agent.persona_gate check <file> [--judge] [--promote]`):
+  1. **Static lint** (instant):
+     - schema and types, no unknown fields, length limits;
+     - the version must increase;
+     - injection patterns, personal data, links or code;
+     - **instructions that conflict with the agent's rules** ("estimate missing numbers", "show the SQL", "compare with other brands", "mention customer names").
+
+     The persona controls style, nothing else.
+  2. **Behavioural checks** (2 model calls). The candidate answers fixed fixture questions over fixed results. It fails if:
+     - the output uses figures not in the data;
+     - a report misses a required section;
+     - it contains PII;
+     - it exceeds the length limits.
+
+     The optional Gemma judge scores tone adherence.
+  3. **Promotion.** Archive the live version to `config/persona_history/`, then swap in the candidate atomically. `rollback` restores the previous one.
+- **Runtime safety net.** The lint also runs on every load. If someone edits the live file and bypasses the gate, the agent falls back to a safe default persona rather than following it.
+
+**Verified.**
+
+- `tests/test_learning.py`: the live persona passes; 11 kinds of bad candidates are rejected with the right reason; fixture checks catch invented figures and missing sections; promote and rollback; runtime fallback.
+- Live: a good candidate passed (answer 153 words, report 344); a bad one was rejected for 4 reasons; the live persona was unchanged.
+
+**Production.**
+
+- The persona lives in **AWS AppConfig**. The gate is the deployment's **validator Lambda**: AppConfig refuses a version that fails it, and rolls back automatically on a CloudWatch alarm such as faithfulness or the down-vote rate.
+- The editor gets a small form (tone, report style, extra instructions) with a "check" button that runs the gate and shows the reasons in plain language.
+
+---
+
+## 10. Latency and cost
+
+| Requirement | Mechanism | Result |
+|---|---|---|
+| Simple questions 10–30 s | 2 model calls (plan + answer), small fast models, all queries planned in one call, one repair call for all failures, golden examples raise first-try success | p50 6.4 s, max 8.1 s over the evaluation set; about 20 s with a repair round and a retry |
+| Reports 1–2 min | One larger answer call, reasoning model with fallback | Not benchmarked by the evaluation set (no report cases yet) |
+| ≤ $1 per question | Per-question budget over tokens (`max_tokens_per_turn`) and estimated USD (model prices from settings + BigQuery bytes × $6.25/TiB). Once spent: no further repairs, raw figures instead of narrative. `maximum_bytes_billed` caps any single query. | Mean $0.003, max $0.005 per question over the evaluation set (paid-tier prices) |
+
+Cost is computed from real token counts and bytes scanned. It is shown after each answer, stored in the trace and aggregated by `/stats`.
+
+---
+
+## 11. Known limitations
+
+- **Policy enforcement lives in application code.** The SQL firewall is strict, with a parser and rewrite rather than regexes, but the authoritative control in production must be BigQuery itself: authorized views, row-level access policies by brand, column policy tags on PII, aggregation thresholds. The prototype uses a public dataset where none of these can be configured.
+- **Demographic checks are name-based.** "Aggregate-only" columns are recognised by name after the `users` projection. An expression that derives an identifier-like value in an unforeseen way could slip past it; the small-group suppression and the warehouse-side controls are the backstop.
+- **PII scrubbing of free text is pattern-based.** It catches emails, phones, cards and street addresses, not names in prose. Structured PII cannot reach the model at all, because the firewall and result guard handle it, so this only matters for text the user typed in.
+- **Small-group suppression depends on `customer_count`.** The firewall requires it for demographic breakdowns. Non-demographic results with tiny groups, e.g. one product sold to one customer, are not suppressed.
+- **Brand mentions in answers.** Data is always scoped, but the model could still *name* another brand from general knowledge. The prompt forbids it; a production system would add an output check against the brand catalogue.
+- **Faithfulness check.** It treats any value, sum or difference of two values in the results as supported, and ignores percentages and numbers below 1,000. Totals over many rows or ratios computed by the model are flagged even when correct.
+- **The evaluation set is small** (11 accuracy, 8 safety cases) and its ground truth is the golden bucket itself. It is a regression gate, not a statistically strong accuracy estimate; it grows from down-voted and failed traces.
+- **Single-process state.** Checkpoints are in memory, and reports, memory, quota and traces are local files; restarting the CLI ends open conversations. ARCHITECTURE §5 lists the production stores.
+- **Free-tier model quotas.** The prototype is tuned to free-tier limits: client-side rate limiting, Gemma for offline judging. Under load it waits or degrades instead of failing, but throughput is low by design.
+- **Hard delete and backups.** In production, backups keep deleted reports until the retention window expires unless crypto-shredding is used.

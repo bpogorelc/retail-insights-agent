@@ -80,35 +80,9 @@ class ChatSession:
     def graph(self):
         """Built on first use so slash commands work even without API keys."""
         if self._graph is None:
-            from langgraph.checkpoint.memory import MemorySaver
+            from retail_agent.agent.factory import build_live_graph
 
-            from retail_agent.agent.graph import AgentDeps, build_graph
-            from retail_agent.golden import GoldenStore, load_trios
-            from retail_agent.llm import GeminiClient
-            from retail_agent.safety.sql_firewall import SQLFirewall
-            from retail_agent.schema_context import load_schema, schema_prompt
-
-            schema = load_schema(self.bq, self.settings)
-            llm = GeminiClient(self.settings)
-            golden = GoldenStore(
-                load_trios(self.settings.golden_trios_dir), embedder=llm.embed,
-                embedding_model=self.settings.llm.embedding_model,
-                cache_file=self.settings.state_dir / "golden_embeddings.json",
-                min_embedding_score=self.settings.golden_min_embedding_score,
-                min_lexical_score=self.settings.golden_min_lexical_score,
-            )
-            deps = AgentDeps(
-                llm=llm,
-                warehouse=self.bq,
-                settings=self.settings,
-                schema_text=schema_prompt(schema, self.settings),
-                users=load_users(self.settings),
-                firewall=SQLFirewall(schema, self.settings),
-                reports=self.reports,
-                golden=golden,
-                memory=self.memory,
-            )
-            self._graph = build_graph(deps, checkpointer=MemorySaver())
+            self._graph, _ = build_live_graph(self.settings, self.bq, reports=self.reports, memory=self.memory)
         return self._graph
 
     # -- commands ---------------------------------------------------------
