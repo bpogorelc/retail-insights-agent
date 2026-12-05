@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+import time
 import uuid
 from collections.abc import Callable
 
@@ -25,6 +26,14 @@ from rich.table import Table
 from retail_agent import __version__
 from retail_agent.config import User, get_settings, load_persona, load_users
 from retail_agent.llm import LLMError
+from retail_agent.observability import (
+    TraceIdFilter,
+    TraceStore,
+    build_trace,
+    compute_stats,
+    current_trace_id,
+    new_trace_id,
+)
 from retail_agent.reports import ReportStore
 from retail_agent.tools.bigquery import BigQueryClient, QueryError
 
@@ -39,6 +48,8 @@ class ChatSession:
         self.user = user
         self.bq = BigQueryClient(self.settings)
         self.reports = ReportStore(self.settings.state_dir / "reports.db")
+        self.traces = TraceStore(self.settings.state_dir / "traces")
+        self.last_trace: dict | None = None
         self._graph = None
         self.thread_id = self._new_thread()
         self.last_turn: dict | None = None
@@ -51,6 +62,9 @@ class ChatSession:
             "/schema": (self.cmd_schema, "Show available tables or one table: /schema [table]"),
             "/persona": (self.cmd_persona, "Show the active report persona"),
             "/reports": (self.cmd_reports, "List your saved reports (ask in chat to open or delete)"),
+            "/trace": (self.cmd_trace, "Show how the last answer was produced: /trace [trace id]"),
+            "/stats": (self.cmd_stats, "Usage, quality and cost metrics: /stats [days, default 7]"),
+            "/rate": (self.cmd_rate, "Rate the last answer: /rate up|down [comment]"),
             "/exit": (self.cmd_exit, "Leave the chat"),
         }
 
@@ -160,6 +174,101 @@ class ChatSession:
             t.add_row(str(r.id), r.title, r.summary()["created_at"], "yes" if r.thread_id == self.thread_id else "")
         console.print(t)
 
+    def cmd_trace(self, args: list[str]) -> None:
+        tr = self.traces.get(args[0]) if args else self.last_trace
+        if not tr:
+            console.print("No trace found." if args else "Nothing to trace yet - ask a question first.")
+            return
+        u = tr.get("usage") or {}
+        console.print(
+            f"[bold]trace {tr['trace_id']}[/] · {tr['ts']} · user {tr['user_id']} · persona v{tr.get('persona_version')}\n"
+            f"intent [cyan]{tr.get('intent')}[/] ({tr.get('response_format') or '-'}) · outcome [bold]{tr['outcome']}[/] · "
+            f"{tr['latency_s']:.1f}s end-to-end · {u.get('tokens', 0):,} tokens · ~${u.get('cost_usd', 0):.4f}"
+        )
+        nodes = tr.get("nodes", [])
+        if nodes:
+            longest = max(n["ms"] for n in nodes) or 1
+            t = Table(title="timeline", title_justify="left")
+            t.add_column("node")
+            t.add_column("ms", justify="right")
+            t.add_column("")
+            for n in nodes:
+                t.add_row(n["node"], f"{n['ms']:,.0f}", "[cyan]" + "█" * max(1, int(30 * n["ms"] / longest)) + "[/]")
+            console.print(t)
+        if tr.get("llm_calls"):
+            t = Table(title="model calls", title_justify="left")
+            for col in ("node", "model", "in", "out", "s", "$", "retries", "fallbacks", "wait s"):
+                t.add_column(col, justify="left" if col in ("node", "model") else "right")
+            for c in tr["llm_calls"]:
+                t.add_row(c["node"], c["model"], f"{c['input_tokens']:,}", f"{c['output_tokens']:,}",
+                          f"{c['latency_s']:.1f}", f"{c.get('cost_usd', 0):.5f}", str(c.get("retries", 0)),
+                          str(c.get("fallbacks", 0)), f"{c.get('rate_wait_s', 0):.0f}")
+            console.print(t)
+        if tr.get("queries"):
+            t = Table(title="queries", title_justify="left")
+            for col in ("purpose", "status", "attempts", "rows", "MB", "dry run ms", "run ms", "error"):
+                t.add_column(col)
+            for q in tr["queries"]:
+                style = STATUS_STYLE.get(q["status"], "white")
+                t.add_row(q["purpose"] or "", f"[{style}]{q['status']}[/]", str(q["attempts"]), str(q["row_count"]),
+                          f"{(q.get('bytes_processed') or 0) / 1e6:.1f}", str(q.get("dry_run_ms") or ""),
+                          str(q.get("execute_ms") or ""), q.get("error_kind") or "")
+            console.print(t)
+        for e in tr.get("security_events", []):
+            console.print(f"[yellow]safety: {e}[/]")
+
+    def cmd_stats(self, args: list[str]) -> None:
+        days = int(args[0]) if args and args[0].isdigit() else 7
+        st = compute_stats(self.traces.read(days))
+        if not st["turns"]:
+            console.print(f"No traced turns in the last {days} day(s).")
+            return
+
+        def fmt(d: dict) -> str:
+            return ", ".join(f"{k} {v}" for k, v in sorted(d.items(), key=lambda kv: -kv[1])) or "-"
+
+        t = Table(title=f"Last {days} day(s)", show_header=False, title_justify="left")
+        t.add_column(style="bold")
+        t.add_column()
+        rows = [
+            ("turns / users", f"{st['turns']} / {st['users']}"),
+            ("outcomes", fmt(st["outcomes"])),
+            ("intents", fmt(st["intents"])),
+            ("analysis answered", f"{st['analysis_success_rate']:.0%}"),
+            ("latency p50 / p95 (analysis)", f"{st['latency_p50_s']:.1f}s / {st['latency_p95_s']:.1f}s"),
+            ("model calls per turn", str(st["model_calls_per_turn"])),
+            ("tokens", f"{st['tokens_total']:,}"),
+            ("cost total / avg / max", f"${st['cost_usd_total']:.4f} / ${st['cost_usd_avg']:.5f} / ${st['cost_usd_max']:.5f}"),
+            ("queries", f"{st['queries']} ({st['query_first_try_success']:.0%} right first time, "
+                        f"{st['self_corrected_queries']} self-corrected)"),
+            ("query errors", fmt(st["query_errors"])),
+            ("models used", fmt(st["models"])),
+            ("retries / fallbacks", f"{st['retries']} / {st['fallbacks']}"),
+            ("safety events", fmt(st["safety_events"])),
+            ("feedback", fmt(st["feedback"])),
+        ]
+        for k, v in rows:
+            t.add_row(k, v)
+        console.print(t)
+
+        from retail_agent.resilience import RateLimiter
+
+        limits = self.settings.llm.rate_limits
+        rl = RateLimiter(limits, self.settings.state_dir / "llm_quota.json")
+        used = [f"{m} {rl.used_today(m)}/{lim.get('rpd', '-')}" for m, lim in limits.items() if rl.used_today(m)]
+        console.print("[dim]model requests today (UTC): " + (", ".join(used) or "none") + "[/]")
+
+    def cmd_rate(self, args: list[str]) -> None:
+        if not args or args[0].lower() not in ("up", "down"):
+            console.print("Usage: /rate up|down [comment]")
+            return
+        if not self.last_trace:
+            console.print("Nothing to rate yet.")
+            return
+        self.traces.feedback(trace_id=self.last_trace["trace_id"], user_id=self.user.user_id,
+                             rating=args[0].lower(), comment=" ".join(args[1:]))
+        console.print("Thanks - feedback recorded.")
+
     def cmd_exit(self, _: list[str]) -> None:
         raise EOFError
 
@@ -182,19 +291,39 @@ class ChatSession:
         from retail_agent.agent.graph import new_turn_input
 
         config = {"configurable": {"thread_id": self.thread_id}}
-        with console.status("[cyan]Analysing...[/]", spinner="dots"):
-            result = self.graph.invoke(new_turn_input(self.user.user_id, text), config)
-        # The graph pauses (interrupt) before any destructive action.
-        while result.get("__interrupt__"):
-            from langgraph.types import Command
+        trace_id = new_trace_id()
+        token = current_trace_id.set(trace_id)
+        t0, human_wait = time.perf_counter(), 0.0
+        result: dict = {}
+        error: str | None = None
+        try:
+            with console.status("[cyan]Analysing...[/]", spinner="dots"):
+                result = self.graph.invoke(new_turn_input(self.user.user_id, text), config)
+            # The graph pauses (interrupt) before any destructive action.
+            while result.get("__interrupt__"):
+                from langgraph.types import Command
 
-            reply = self._ask_confirmation(result["__interrupt__"][0].value)
-            with console.status("[cyan]Working...[/]", spinner="dots"):
-                result = self.graph.invoke(Command(resume=reply), config)
+                w0 = time.perf_counter()
+                reply = self._ask_confirmation(result["__interrupt__"][0].value)
+                human_wait += time.perf_counter() - w0
+                with console.status("[cyan]Working...[/]", spinner="dots"):
+                    result = self.graph.invoke(Command(resume=reply), config)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"[:300]
+            raise
+        finally:
+            # Every turn is traced, including ones that crashed.
+            self.last_trace = build_trace(
+                result, trace_id=trace_id, user_id=self.user.user_id, thread_id=self.thread_id, question=text,
+                latency_s=time.perf_counter() - t0 - human_wait,
+                persona_version=load_persona(self.settings).version, error=error,
+            )
+            self.traces.write(self.last_trace)
+            current_trace_id.reset(token)
         self.last_turn = result
         console.print()
         console.print(Markdown(result.get("answer") or "_(no answer)_"))
-        console.print(self._footer(result))
+        console.print(self._footer(result, trace_id))
 
     @staticmethod
     def _ask_confirmation(request: dict) -> str:
@@ -217,7 +346,7 @@ class ChatSession:
             return ""
 
     @staticmethod
-    def _footer(result: dict) -> str:
+    def _footer(result: dict, trace_id: str = "") -> str:
         calls = result.get("llm_calls", [])
         queries = result.get("queries", [])
         tokens = sum(c["input_tokens"] + c["output_tokens"] for c in calls)
@@ -240,6 +369,8 @@ class ChatSession:
         events = result.get("security_events", [])
         if events:
             parts.append(f"[yellow]{len(events)} safety event{'s' * (len(events) != 1)}[/]")
+        if trace_id:
+            parts.append(f"trace {trace_id}")
         return "[dim]" + " · ".join(parts) + "[/]\n"
 
 
@@ -247,10 +378,12 @@ def _setup_logging(settings) -> None:
     """Logs go to var/logs/agent.log, never to the chat window."""
     log_dir = settings.state_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
+    handler = logging.FileHandler(log_dir / "agent.log", encoding="utf-8")
+    handler.addFilter(TraceIdFilter())  # every line carries the turn's trace id
     logging.basicConfig(
         level=settings.log_level,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        handlers=[logging.FileHandler(log_dir / "agent.log", encoding="utf-8")],
+        format="%(asctime)s %(levelname)s trace=%(trace_id)s %(name)s: %(message)s",
+        handlers=[handler],
         force=True,
     )
     for noisy in ("google", "google_genai", "urllib3", "httpx", "httpx2", "httpcore"):

@@ -88,6 +88,8 @@ class QueryRecord(TypedDict, total=False):
     truncated: bool
     bytes_processed: int
     attempts: int
+    dry_run_ms: int       # warehouse timings of the last attempt
+    execute_ms: int
 
 
 class LLMCall(TypedDict):
@@ -100,6 +102,13 @@ class LLMCall(TypedDict):
     retries: int         # transient errors retried
     fallbacks: int       # models skipped/failed before this one answered
     rate_wait_s: float   # time waited for a rate-limit slot
+
+
+def _timings(old: list[dict] | None, new: list[dict] | None) -> list[dict]:
+    """Reducer for node timings: nodes append, and `None` resets (new turn)."""
+    if new is None:
+        return []
+    return [*(old or []), *new]
 
 
 class AgentState(TypedDict, total=False):
@@ -122,3 +131,5 @@ class AgentState(TypedDict, total=False):
     pending_delete: list[dict]
     # Tokens and estimated cost of the turn: {tokens, llm_usd, bq_usd, cost_usd, bytes_scanned}
     usage: dict
+    # [{node, ms}] in execution order, for traces
+    node_timings: Annotated[list[dict], _timings]

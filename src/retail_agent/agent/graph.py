@@ -38,8 +38,11 @@ Design choices:
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol
@@ -229,6 +232,21 @@ def _title_from(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _timed(name: str, fn: Callable) -> Callable:
+    """Wrap a node so its duration lands in `node_timings` (see traces)."""
+    wants_config = "config" in inspect.signature(fn).parameters
+
+    def node(state: AgentState, config: RunnableConfig) -> dict:
+        t0 = time.perf_counter()
+        out = fn(state, config) if wants_config else fn(state)
+        out = dict(out or {})
+        out["node_timings"] = [{"node": name, "ms": round((time.perf_counter() - t0) * 1000, 1)}]
+        return out
+
+    node.__name__ = name
+    return node
+
+
 def build_graph(deps: AgentDeps, checkpointer=None):
     settings = deps.settings
     max_repair_rounds = max(settings.max_sql_attempts - 1, 0)
@@ -396,8 +414,12 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             try:
                 checked = deps.firewall.check(q["sql"], user)
                 q.update(executed_sql=checked.sql, scoped=checked.scoped)
+                t0 = time.perf_counter()
                 deps.warehouse.dry_run(checked.sql)
+                t1 = time.perf_counter()
+                q["dry_run_ms"] = round((t1 - t0) * 1000)
                 res = deps.warehouse.execute(checked.sql)
+                q["execute_ms"] = round((time.perf_counter() - t1) * 1000)
             except QueryError as exc:
                 if exc.kind in (QueryErrorKind.POLICY, QueryErrorKind.FORBIDDEN):
                     events.append(f"sql_blocked:{exc.message[:80]}")
@@ -595,15 +617,15 @@ def build_graph(deps: AgentDeps, checkpointer=None):
         }
 
     g = StateGraph(AgentState)
-    g.add_node("guard", guard)
-    g.add_node("plan", plan)
-    g.add_node("respond", respond)
-    g.add_node("reports", reports)
-    g.add_node("confirm_delete", confirm_delete)
-    g.add_node("execute", execute)
-    g.add_node("repair", repair)
-    g.add_node("answer", answer)
-    g.add_node("finalize", finalize)
+    g.add_node("guard", _timed("guard", guard))
+    g.add_node("plan", _timed("plan", plan))
+    g.add_node("respond", _timed("respond", respond))
+    g.add_node("reports", _timed("reports", reports))
+    g.add_node("confirm_delete", _timed("confirm_delete", confirm_delete))
+    g.add_node("execute", _timed("execute", execute))
+    g.add_node("repair", _timed("repair", repair))
+    g.add_node("answer", _timed("answer", answer))
+    g.add_node("finalize", _timed("finalize", finalize))
 
     g.add_edge(START, "guard")
     g.add_conditional_edges("guard", route_after_guard, {"plan": "plan", "finalize": "finalize"})
@@ -634,4 +656,5 @@ def new_turn_input(user_id: str, question: str) -> dict:
         "saved_report_id": None,
         "pending_delete": [],
         "usage": {},
+        "node_timings": None,  # reset
     }
