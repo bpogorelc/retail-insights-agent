@@ -51,6 +51,16 @@ guard → plan → execute ⇄ repair → answer → finalize
 - **`answer`.** Writes from the guarded results only. It uses the persona, the user's preferences, and for reports the required sections plus the approved structure from the golden bucket. Reports may use the stronger reasoning model and are saved automatically.
 - **Cost of a typical question.** Two model calls; each repair round adds one.
 
+**Why LangGraph.** The requirements call for strict, explicit control flow, and LangGraph provides it directly:
+
+- **Confirmation before deletion.** Built-in `interrupt()` and checkpointing pause the graph before a report is deleted and resume it on the user's answer (§3).
+- **Self-correcting SQL.** Conditional edges express the `execute ⇄ repair` retry loop, with a fixed bound on rounds (§4).
+- **Traceability.** Each node is a separate step with its own inputs and outputs, so every step of a turn can be traced and debugged on its own (§5).
+
+The alternative was Google's Agent Development Kit (ADK). It fits Gemini more natively, but it is weaker for this kind of strict, explicit control flow. The model layer sits behind `agent/models.py`, so the choice of framework does not tie the agent to one model provider.
+
+**Experience.** I have used LangGraph for a governed text-to-SQL analytics agent: read-only SQL checked against approved tables and metric definitions, role-limited execution, and evaluation of SQL correctness and faithfulness. I have also used LangChain in several production RAG and NLP systems. I have built and deployed a multi-step agent with Google ADK and Gemini on Google's managed Agent Runtime, so the comparison above comes from using both.
+
 **Model roles.** Configured in `config/settings.yaml`; any model can be swapped without code changes.
 
 | Role | Model | Used for |
