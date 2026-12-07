@@ -2,8 +2,10 @@
 
 Column lists come from BigQuery (cached on disk so startup needs no API
 call), with PII columns removed: the model cannot select what it has never
-heard of. Business semantics that a schema cannot express (what counts as
-revenue, valid status values, date range) are written by hand below.
+heard of. Technical semantics that a schema cannot express (join keys,
+status values, date handling) are written by hand below; business
+definitions (what counts as revenue, default periods, age bands) come from
+the glossary in `config/metrics.yaml` (see `retail_agent.glossary`).
 """
 
 from __future__ import annotations
@@ -17,10 +19,7 @@ from retail_agent.tools.bigquery import BigQueryClient
 log = logging.getLogger(__name__)
 
 BUSINESS_NOTES = """\
-Business semantics (read carefully):
-- Revenue = SUM(order_items.sale_price). Exclude items with status 'Cancelled' or 'Returned'
-  unless the question is about cancellations/returns.
-- Gross margin = SUM(order_items.sale_price - products.cost).
+Data notes (read carefully):
 - order_items.status / orders.status values: 'Processing', 'Shipped', 'Complete', 'Cancelled', 'Returned'.
 - order_items is the grain for sales; join products ON products.id = order_items.product_id,
   orders ON orders.order_id = order_items.order_id, users ON users.id = order_items.user_id.
@@ -72,4 +71,11 @@ def schema_prompt(schema: dict[str, list[dict]], settings: Settings | None = Non
             if f"{table}.{c['name']}".lower() not in settings.pii_columns
         ]
         lines.append(f"- {table}({', '.join(visible)})")
-    return "\n".join(lines) + "\n\n" + BUSINESS_NOTES
+    text = "\n".join(lines) + "\n\n" + BUSINESS_NOTES
+    if settings.glossary_file is not None:
+        from retail_agent.glossary import load_glossary
+
+        glossary = load_glossary(settings.glossary_file).as_prompt()
+        if glossary:
+            text += "\n" + glossary + "\n"
+    return text

@@ -110,3 +110,4 @@ paths:
   persona_file: config/persona.yaml
   users_file: config/users.yaml
   golden_trios_dir: data/golden_trios
+  glossary_file: config/metrics.yaml   # business glossary (metric, period and dimension definitions)

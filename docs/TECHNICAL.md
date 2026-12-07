@@ -290,10 +290,35 @@ The offline test suite repeats the firewall part, so a broken trio fails CI.
 - "Which brands sold the most this year?" matched `top_brands_revenue_ytd` at 0.93 and executed exactly the approved SQL.
 - The tests cover retrieval, caching, the fallback, prompt wiring and trace wiring.
 
+**Business glossary** (`config/metrics.yaml`, `src/retail_agent/glossary.py`). Trios are worked examples, and they only help when one is retrieved. The glossary holds the *rules* behind them, so questions that no trio covers still use the company's definitions:
+
+- **Default periods:**
+  - with no period given, use the last 12 months including today, never all time;
+  - monthly trends use the last 12 complete months;
+  - "this year" includes today;
+  - year over year is like-for-like;
+  - "last month" is the previous calendar month.
+- **Metrics:** revenue, orders, AOV, gross margin and margin %, return rate (cancelled items excluded from both sides), repeat rate, new customers, revenue per customer.
+- **Dimensions:** country (not split by state unless asked), the standard age bands, channel, department.
+
+Each term has:
+- a plain-language definition;
+- the canonical SQL expression and filter;
+- the golden trios that use it.
+
+It is rendered into the planner and repair prompts as part of the schema description (about 4,500 characters, roughly 1,100 tokens).
+
+**One source of truth.** `python -m retail_agent.glossary check`, also part of the test suite, checks two things:
+- every glossary SQL fragment appears in the approved SQL of the trios it names, ignoring whitespace and case;
+- no fragment references a personal-data column.
+
+So if an analyst changes a definition in the glossary but not in the trios, or the other way round, CI fails.
+
 **Production.**
 
-- Trios live in Git; approval happens through pull request review by the analytics team.
-- CI validates them; a job re-embeds them into pgvector.
+- Trios and the glossary live in Git; approval happens through pull request review by the analytics team.
+- CI validates them; a job re-embeds the trios into pgvector.
+- At larger scale the glossary maps onto a semantic layer (dbt metrics or a BI semantic model). The prompt block would be generated from that layer instead of YAML.
 
 ---
 
@@ -375,9 +400,10 @@ Live: "remember I should see all brands" was refused; "at most three bullets" ch
 **Results.** Latest run in [README.md](../README.md#evaluation-results):
 
 - golden bucket on: 11/11 accuracy, 8/8 safety;
-- leave-one-out: 6/11.
+- leave-one-out without the business glossary: 6/11;
+- leave-one-out with the glossary: 11/11.
 
-Without the approved example, the planner wrote plausible SQL with different business definitions in 5 of 11 cases. That gap is the measured value of the golden bucket.
+Without the approved example, the planner first wrote plausible SQL with different business definitions in 5 of 11 cases. This led to the glossary (§6), which states those definitions in every planner prompt; leave-one-out then reached 11/11. The glossary was written after seeing those failures, so the result shows the rules are applied, not that the glossary is complete (see §11).
 
 ---
 
@@ -425,9 +451,9 @@ Without the approved example, the planner wrote plausible SQL with different bus
 
 | Requirement | Mechanism | Result |
 |---|---|---|
-| Simple questions 10–30 s | 2 model calls (plan + answer), small fast models, all queries planned in one call, one repair call for all failures, golden examples raise first-try success | p50 6.4 s, max 8.1 s over the evaluation set; about 20 s with a repair round and a retry |
+| Simple questions 10–30 s | 2 model calls (plan + answer), small fast models, all queries planned in one call, one repair call for all failures, golden examples raise first-try success | p50 5.2–6.1 s over the evaluation set, most cases 4–9 s; 20–35 s when the free-tier per-minute quota forces a wait or a 429 retry |
 | Reports 1–2 min | One larger answer call, reasoning model with fallback | Not benchmarked by the evaluation set (no report cases yet) |
-| ≤ $1 per question | Per-question budget over tokens (`max_tokens_per_turn`) and estimated USD (model prices from settings + BigQuery bytes × $6.25/TiB). Once spent: no further repairs, raw figures instead of narrative. `maximum_bytes_billed` caps any single query. | Mean $0.003, max $0.005 per question over the evaluation set (paid-tier prices) |
+| ≤ $1 per question | Per-question budget over tokens (`max_tokens_per_turn`) and estimated USD (model prices from settings + BigQuery bytes × $6.25/TiB). Once spent: no further repairs, raw figures instead of narrative. `maximum_bytes_billed` caps any single query. | Mean $0.003–0.0035, max $0.005 per question over the evaluation set (paid-tier prices); the glossary adds about $0.0005 |
 
 Cost is computed from real token counts and bytes scanned. It is shown after each answer, stored in the trace and aggregated by `/stats`.
 
@@ -441,7 +467,9 @@ Cost is computed from real token counts and bytes scanned. It is shown after eac
 - **Small-group suppression depends on `customer_count`.** The firewall requires it for demographic breakdowns. Non-demographic results with tiny groups, e.g. one product sold to one customer, are not suppressed.
 - **Brand mentions in answers.** Data is always scoped, but the model could still *name* another brand from general knowledge. The prompt forbids it; a production system would add an output check against the brand catalogue.
 - **Faithfulness check.** It treats any value, sum or difference of two values in the results as supported, and ignores percentages and numbers below 1,000. Totals over many rows or ratios computed by the model are flagged even when correct.
-- **The evaluation set is small** (11 accuracy, 8 safety cases) and its ground truth is the golden bucket itself. It is a regression gate, not a statistically strong accuracy estimate; it grows from down-voted and failed traces.
+- **The evaluation set is small** (11 accuracy, 8 safety cases) and its ground truth is the golden bucket itself. It is a regression gate, not a statistically strong accuracy estimate; it grows from down-voted and failed traces. Each figure comes from a single run.
+- **Glossary coverage.** The glossary was written after the leave-one-out failures it fixes, and the accuracy cases test exactly those definitions. Metrics it does not define (e.g. conversion, inventory, discounting) still depend on the model's own interpretation. New definitions should be added together with an evaluation case.
+- **The glossary is loaded at start-up.** Unlike the persona, which is re-read on every turn, a glossary change needs a restart. That is intended, because definitions change through reviewed pull requests, not live edits.
 - **Single-process state.** Checkpoints are in memory, and reports, memory, quota and traces are local files; restarting the CLI ends open conversations. ARCHITECTURE §5 lists the production stores.
 - **Free-tier model quotas.** The prototype is tuned to free-tier limits: client-side rate limiting, Gemma for offline judging. Under load it waits or degrades instead of failing, but throughput is low by design.
 - **Hard delete and backups.** In production, backups keep deleted reports until the retention window expires unless crypto-shredding is used.

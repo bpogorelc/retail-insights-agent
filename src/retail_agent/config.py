@@ -90,6 +90,7 @@ class Settings:
     persona_file: Path
     users_file: Path
     golden_trios_dir: Path
+    glossary_file: Path | None = None
     golden_top_k: int = 2
     golden_min_embedding_score: float = 0.68
     golden_min_lexical_score: float = 0.30
@@ -149,6 +150,7 @@ def get_settings() -> Settings:
         persona_file=p("persona_file"),
         users_file=p("users_file"),
         golden_trios_dir=p("golden_trios_dir"),
+        glossary_file=p("glossary_file") if "glossary_file" in paths else None,
         golden_top_k=int((cfg.get("golden") or {}).get("top_k", 2)),
         golden_min_embedding_score=float((cfg.get("golden") or {}).get("min_embedding_score", 0.68)),
         golden_min_lexical_score=float((cfg.get("golden") or {}).get("min_lexical_score", 0.30)),

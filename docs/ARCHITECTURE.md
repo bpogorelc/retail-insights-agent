@@ -99,7 +99,7 @@ flowchart LR
 | Agent runtime | ECS Fargate service running the LangGraph app; autoscaling on active connections / CPU | Turns last up to 2 minutes and can pause for a delete confirmation. A long-lived container with warm HTTP and BigQuery clients suits that better than Lambda. No cluster to operate. |
 | Conversation state | LangGraph checkpointer in Aurora PostgreSQL (`langgraph-checkpoint-postgres`) | Conversations survive restarts and can be resumed on any task. The delete-confirmation `interrupt()` resumes from the checkpoint. |
 | Saved reports | Aurora PostgreSQL: `reports` + `deletion_audit` tables | Author-only queries (`WHERE author_id = :caller`), transactional hard delete and an audit row in the same transaction. |
-| Golden bucket | YAML in a Git repository (analyst review by pull request), published to S3. Embeddings in pgvector in the same Aurora cluster. | Approval happens through code review with history. The index is tiny (hundreds of trios), so a separate vector database is not justified. |
+| Golden bucket and glossary | YAML in a Git repository (analyst review by pull request), published to S3. Trio embeddings in pgvector in the same Aurora cluster. CI checks that glossary definitions match the trios' approved SQL. | Approval happens through code review with history. The index is tiny (hundreds of trios), so a separate vector database is not justified. |
 | User memory | DynamoDB, partition key `user_id` | Small per-user documents, single-digit-ms reads on every turn. |
 | Quota counters | DynamoDB atomic counters (or ElastiCache) | All agent tasks share one view of per-minute and per-day model quotas. |
 | Persona | AWS AppConfig hosted configuration. The deployment strategy runs a **validator Lambda** (the persona quality gate) and rolls back automatically on alarm. | Tone changes need no code change or deploy. A version that fails validation never goes live. Every version is kept. |
@@ -115,7 +115,7 @@ flowchart LR
 1. **Authenticate.** The browser authenticates with the corporate IdP through Cognito and opens a WebSocket with the JWT. API Gateway validates the token. The agent resolves the user's brands from the access table; they are never taken from the message.
 2. **Guard.** Deterministic input checks (injection patterns, personal-data requests, SQL writes, size). This costs no tokens.
 3. **Plan.** One model call returns a structured plan: intent, standalone question and 1–3 SQL queries. Its context is:
-   - the schema;
+   - the schema and the business glossary (approved metric, period and dimension definitions);
    - the top-2 golden trios by embedding similarity;
    - the user's preferences;
    - recent history.
@@ -146,7 +146,7 @@ flowchart LR
 |---|---|
 | Model calls (plan + answer) | 2 × 2–6 s |
 | BigQuery dry run + execution | 1–3 s per query |
-| **Simple question, total** | **5–10 s** measured; about 20 s with a repair round (10–30 s target) |
+| **Simple question, total** | **4–9 s** measured for most questions; 20–35 s with a repair round or a free-tier quota wait (10–30 s target) |
 | Report | one longer answer call, on the reasoning model when its quota allows (1–2 min target) |
 
 Measures that keep it there:

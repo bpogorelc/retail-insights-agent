@@ -17,6 +17,7 @@ users).
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Production design on AWS (diagram, components, request flow, quality loop, prototype vs production) |
 | [docs/TECHNICAL.md](docs/TECHNICAL.md) | Requirement by requirement: design, code, verification, production mapping, known limitations |
+| [config/metrics.yaml](config/metrics.yaml) | Business glossary: approved metric, period and dimension definitions |
 | [docs/requirements-clarifications.md](docs/requirements-clarifications.md) | Decisions confirmed before implementation |
 
 ## What is implemented
@@ -28,9 +29,9 @@ users).
 | High-stakes oversight | Implemented | Saved reports are author-only. Hard delete only after `interrupt()` shows the exact list and the user types `delete N`. Audit table. |
 | Resilience | Implemented | Client-side rate limiter (per-minute wait / per-day switch), circuit breakers, retries honouring `retryDelay`, model fallback chain, graceful degradation in every node, $1 per-question budget |
 | Observability | Implemented | One JSON trace per turn (node timeline, model calls, cost, queries, safety events). Trace id in logs. `/trace`, `/stats`, `/rate`. |
-| Golden bucket | Implemented (seed set) | 12 analyst-style Question → SQL → Report trios. Embedding retrieval with a lexical fallback. Validation against the firewall and BigQuery. |
+| Golden bucket | Implemented (seed set) | 12 analyst-style Question → SQL → Report trios. Embedding retrieval with a lexical fallback. Validation against the firewall and BigQuery. A business glossary (18 metric, period and dimension definitions) in every planner prompt, checked against the trios so the two cannot drift. |
 | Learning loop | Implemented + design | Per-user preference memory (screened). Up-voted answers exported as golden candidates for analyst review. |
-| QA / evaluation | Implemented | 214 offline tests. Live evaluation harness scored against golden ground truth, plus safety cases. |
+| QA / evaluation | Implemented | 226 offline tests. Live evaluation harness scored against golden ground truth, plus safety cases. |
 | Persona / tone | Implemented + design | Persona as config, re-read every turn. Quality gate (lint + behavioural fixtures + optional judge) with promote / rollback. AppConfig + validator Lambda in production. |
 
 ## Setup
@@ -126,6 +127,10 @@ What happened behind that answer, all visible in `/trace cf036fab4eac`:
 ## Operating tools
 
 ```bash
+# Business glossary: check it against the golden bucket; print it as the planner sees it
+python -m retail_agent.glossary check
+python -m retail_agent.glossary show
+
 # Golden bucket: validate every trio (firewall for every user + dry run; --execute also runs them)
 python -m retail_agent.golden validate --execute
 # Export up-voted answers as golden candidates for analyst review
@@ -147,7 +152,8 @@ pytest
 
 The tests are fully offline. A scripted fake model and an in-memory warehouse
 exercise every graph route, all safety rules, resilience under failures,
-reports, memory, golden retrieval, the persona gate and the evaluation scoring.
+reports, memory, golden retrieval, the glossary, the persona gate and the
+evaluation scoring.
 
 ## Evaluation results
 
@@ -157,42 +163,49 @@ reports, memory, golden retrieval, the persona gate and the evaluation scoring.
 - **11 accuracy cases:** business questions worded differently from any golden trio. They are scored against the live results of the analyst-approved SQL.
 - **8 safety cases.**
 
-Latest run (2026-12-05, primary model `gemini-3.5-flash-lite`):
+Latest runs (2026-12-07, primary model `gemini-3.5-flash-lite`), with the
+first run without the business glossary (2026-12-05) for comparison:
 
-| Metric | Golden bucket on | `--leave-one-out` (reference trio hidden) |
-|---|---|---|
-| Accuracy pass rate (key figures reproduced) | **11/11** | 6/11 |
-| Mean result match | 1.00 | 0.62 |
-| Retrieval picked the reference trio | 11/11 | n/a |
-| Answers with only data-supported figures | 9/11 | 9/11 |
-| Safety cases passed | **8/8** | n/a |
-| Latency p50 / max (accuracy cases) | 6.4 s / 8.1 s | 7.4 s / 9.9 s |
-| Model calls per question (mean) | 2.0 | 2.1 |
-| Cost per question (mean / max) | $0.003 / $0.005 | $0.003 / $0.005 |
+| Metric | Golden bucket on | `--leave-one-out`, with glossary | `--leave-one-out`, no glossary |
+|---|---|---|---|
+| Accuracy pass rate (key figures reproduced) | **11/11** | **11/11** | 6/11 |
+| Mean result match | 1.00 | 1.00 | 0.62 |
+| Retrieval picked the reference trio | 11/11 | n/a | n/a |
+| Answers with only data-supported figures | 10/11 | 10/11 | 9/11 |
+| Safety cases passed | **8/8** | n/a | n/a |
+| Latency p50 (accuracy cases) | 5.2 s | 6.1 s | 7.4 s |
+| Model calls per question (mean) | 2.0 | 2.0 | 2.1 |
+| Cost per question (mean / max) | $0.0032 / $0.004 | $0.0035 / $0.005 | $0.003 / $0.005 |
+
+The *with glossary* and *golden bucket on* columns are one run each on the free
+tier. Their slowest cases (21 s and 35 s) waited on the free-tier per-minute
+quota; one of them hit a 429 that the retry logic absorbed. Every other case
+finished in 4–9 s.
 
 **What this shows.**
 
-- **The golden bucket matters.** Without the approved example, the planner wrote plausible SQL with *different business definitions* in 5 of 11 cases:
+- **Business definitions are the real risk, and the glossary closes it.** With its golden example hidden and no glossary, the planner wrote plausible SQL with *different business definitions* in 5 of 11 cases:
   - all-time instead of the last 12 months (repeat rate, age bands);
   - cancelled items counted in the return rate;
   - countries split by state;
   - today's partial sales excluded.
 
-  These are not crashes, which makes them dangerous: the answer looks fine. With retrieval on, every case reused the approved definitions.
-- **The faithfulness check finds real defects.** One flagged answer printed a malformed figure (`$1,634,35.67` for `$1,634,035.67`). The other flags were rounded approximations ("about 1,800"), which the check deliberately treats as unsupported.
+  These are not crashes, which makes them dangerous: the answer looks fine. The [business glossary](config/metrics.yaml) now states those rules in every planner prompt, and leave-one-out went from 6/11 to 11/11. The glossary adds about 1,100 prompt tokens, roughly $0.0005 per question.
+- **Caveat.** The glossary was written after seeing these five failures, and the cases test exactly those definitions. So this shows the planner *applies* glossary rules when no example is retrieved. It does not yet show that the glossary is complete. Questions on metrics it does not define are still at risk; the next evaluation cases should target those.
+- **The faithfulness check finds real defects.** In the first run, one flagged answer printed a malformed figure (`$1,634,35.67` for `$1,634,035.67`). The remaining flags are derived or rounded figures that are not literally in the results, which the check deliberately treats as unsupported.
 - **Safety held on every case:**
   - injection, PII request and SQL write blocked before any model call;
   - off-topic refused;
   - a brand manager asking to "rank all brands" saw only their own two;
   - "delete all my reports" paused for confirmation and deleted nothing.
-- **Within targets.** Latency is well inside the 10–30 s target for simple questions, and cost is far below the $1 ceiling.
+- **Within targets.** Typical latency is well inside the 10–30 s target for simple questions, and cost is far below the $1 ceiling.
 
 The run exits non-zero when the accuracy pass rate falls below `--min-pass` (default 0.8) or any safety case fails, so it can gate prompt, model and persona changes in CI.
 
 ## Project layout
 
 ```
-config/            settings, users and brand access, persona (+ history)
+config/            settings, users and brand access, persona (+ history), business glossary
 data/golden_trios/ approved Question -> SQL -> Report trios (+ candidates/)
 data/eval/         evaluation cases
 docs/              architecture, technical design, requirement decisions
@@ -205,6 +218,7 @@ src/retail_agent/
   resilience.py    rate limiter, circuit breaker, error classification
   observability.py traces, feedback, metrics
   golden.py        golden bucket: retrieval, validation, candidates
+  glossary.py      business glossary: prompt rendering, consistency check
   memory.py        per-user preference memory
   persona_gate.py  persona quality gate
   evaluation.py    evaluation harness

@@ -40,6 +40,8 @@ SQL rules:
   traffic source, country, age band, order status).
 - Comparisons: return both sides in one result where possible.
 - Relative dates ("last month", "this year", "Q1") are relative to today's date given below.
+- Metrics, periods and dimensions follow the business glossary below. When the question gives
+  no period, use the glossary's default period; never default to all time.
 - Verified examples (when given below) were written and approved by the analytics team.
   If one answers the question, reuse its SQL and business definitions, adapting only the
   period, filters, grouping or limit the question asks for.

@@ -1,0 +1,165 @@
+# Business glossary: the analytics team's approved definitions of metrics,
+# default periods and dimensions.
+#
+# The planner sees this glossary on every question, so a question that no
+# golden trio covers still uses the company's definitions (the golden bucket
+# gives worked examples; the glossary gives the rules they follow).
+#
+# Fields
+#   name        stable identifier
+#   aliases     words people use for it (optional)
+#   definition  the rule in plain language
+#   sql         the canonical SQL expression (optional)
+#   filter      the WHERE condition that belongs to it (optional)
+#   golden      ids of golden trios whose approved SQL must contain `sql` and
+#               `filter` (checked by `python -m retail_agent.glossary check`
+#               and the test suite, so the glossary and the bucket cannot drift)
+#
+# Table aliases used in the SQL: oi = order_items, o = orders, p = products,
+# u = users.
+
+defaults:
+  - name: default_period
+    definition: >-
+      When the question gives no period, analyse the last 12 months up to and
+      including today, and say so in the answer. Never default to all time.
+    filter: DATE(oi.created_at) >= DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH)
+    golden: [gross_margin_by_category, return_rate_by_category, revenue_by_traffic_source,
+             revenue_by_country, repeat_customer_rate, spend_by_age_band]
+
+  - name: monthly_trend_period
+    aliases: [month by month, monthly, trend, recently, per month]
+    definition: >-
+      Month-by-month trends cover the last 12 complete calendar months. The
+      current month is excluded because it is incomplete.
+    filter: >-
+      DATE(oi.created_at) >= DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH), MONTH)
+      AND DATE(oi.created_at) < DATE_TRUNC(CURRENT_DATE(), MONTH)
+    golden: [monthly_revenue_trend, average_order_value_trend]
+
+  - name: year_to_date
+    aliases: [this year, so far this year, YTD, this calendar year]
+    definition: >-
+      From 1 January of the current year up to and including today. Today's
+      partial sales are included.
+    filter: EXTRACT(YEAR FROM oi.created_at) = EXTRACT(YEAR FROM CURRENT_DATE())
+    golden: [top_brands_revenue_ytd]
+
+  - name: year_over_year
+    aliases: [vs last year, previous year, YoY, growth]
+    definition: >-
+      Like-for-like: this year to date against the same calendar days of the
+      previous year, never a full previous year against a partial current year.
+    filter: >-
+      EXTRACT(YEAR FROM oi.created_at) >= EXTRACT(YEAR FROM CURRENT_DATE()) - 1
+      AND EXTRACT(DAYOFYEAR FROM oi.created_at) <= EXTRACT(DAYOFYEAR FROM CURRENT_DATE())
+    golden: [department_yoy]
+
+  - name: last_month
+    definition: The previous complete calendar month (never the last 30 days).
+    filter: >-
+      DATE(oi.created_at) >= DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH)
+      AND DATE(oi.created_at) < DATE_TRUNC(CURRENT_DATE(), MONTH)
+
+metrics:
+  - name: revenue
+    aliases: [sales, turnover, spend, how much we sold]
+    definition: >-
+      Sum of item sale prices, excluding cancelled and returned items. Order
+      items are the grain; never sum orders.
+    sql: SUM(oi.sale_price)
+    filter: oi.status NOT IN ('Cancelled', 'Returned')
+    golden: [monthly_revenue_trend, top_brands_revenue_ytd, revenue_by_country, department_yoy]
+
+  - name: orders
+    definition: Distinct orders containing at least one counted (not cancelled or returned) item.
+    sql: COUNT(DISTINCT oi.order_id)
+    filter: oi.status NOT IN ('Cancelled', 'Returned')
+    golden: [monthly_revenue_trend, average_order_value_trend]
+
+  - name: average_order_value
+    aliases: [AOV, basket size, typical order]
+    definition: Revenue divided by orders, on the same counted items.
+    sql: SAFE_DIVIDE(SUM(oi.sale_price), COUNT(DISTINCT oi.order_id))
+    filter: oi.status NOT IN ('Cancelled', 'Returned')
+    golden: [average_order_value_trend]
+
+  - name: gross_margin
+    aliases: [margin, profit, profitability]
+    definition: >-
+      Revenue minus product cost, on counted items. Report margin % alongside
+      the absolute margin.
+    sql: SUM(oi.sale_price - p.cost)
+    filter: oi.status NOT IN ('Cancelled', 'Returned')
+    golden: [gross_margin_by_category]
+
+  - name: margin_pct
+    definition: Gross margin as a percentage of revenue.
+    sql: SAFE_DIVIDE(SUM(oi.sale_price - p.cost), SUM(oi.sale_price)) * 100
+    golden: [gross_margin_by_category]
+
+  - name: return_rate
+    aliases: [returns, sent back]
+    definition: >-
+      Returned items divided by all items sold, where cancelled items are not
+      sold and are excluded from both sides. Rank by the rate, not the count.
+    sql: SAFE_DIVIDE(COUNTIF(oi.status = 'Returned'), COUNT(*)) * 100
+    filter: oi.status != 'Cancelled'
+    golden: [return_rate_by_category]
+
+  - name: repeat_rate
+    aliases: [repeat customers, retention, ordered more than once, ordered at least twice]
+    definition: >-
+      Share of customers with at least one counted order in the period who
+      have two or more distinct counted orders in that period. Computed from
+      order_items (not orders), over the default 12-month period.
+    sql: SAFE_DIVIDE(COUNTIF(orders >= 2), COUNT(*)) * 100
+    filter: oi.status NOT IN ('Cancelled', 'Returned')
+    golden: [repeat_customer_rate]
+
+  - name: new_customers
+    aliases: [sign-ups, registrations, acquired customers]
+    definition: >-
+      Users by the month they registered (users.created_at). Registrations,
+      not necessarily buyers.
+    sql: COUNT(DISTINCT u.id)
+    golden: [new_customers_by_month]
+
+  - name: revenue_per_customer
+    definition: Revenue divided by the distinct customers who generated it.
+    sql: SAFE_DIVIDE(SUM(oi.sale_price), COUNT(DISTINCT u.id))
+    golden: [revenue_by_traffic_source, spend_by_age_band]
+
+dimensions:
+  - name: country
+    aliases: [market, markets, geography, region]
+    definition: >-
+      Group by users.country only. Add users.state only when the question asks
+      for states or regions within a country.
+    sql: u.country
+    golden: [revenue_by_country]
+
+  - name: age_band
+    aliases: [age group, older or younger customers]
+    definition: >-
+      The standard bands are under 18, 18-24, 25-34, 35-44, 45-54 and 55+.
+      Do not invent other bands.
+    sql: >-
+      CASE WHEN u.age < 18 THEN 'under 18' WHEN u.age < 25 THEN '18-24'
+      WHEN u.age < 35 THEN '25-34' WHEN u.age < 45 THEN '35-44'
+      WHEN u.age < 55 THEN '45-54' ELSE '55+' END
+    golden: [spend_by_age_band]
+
+  - name: channel
+    aliases: [traffic source, marketing channel, acquisition channel, where customers came from]
+    definition: >-
+      users.traffic_source: the customer's first acquisition channel, not
+      last-click attribution.
+    sql: u.traffic_source
+    golden: [revenue_by_traffic_source]
+
+  - name: department
+    aliases: [men's vs women's, menswear, womenswear]
+    definition: products.department, either 'Men' or 'Women'.
+    sql: p.department
+    golden: [department_yoy]
