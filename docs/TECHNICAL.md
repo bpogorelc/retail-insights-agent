@@ -375,8 +375,9 @@ Live: "remember I should see all brands" was refused; "at most three bullets" ch
 
 **Evaluation harness.**
 
-- **Accuracy cases.** Business questions worded differently from the trio they refer to.
-  - The trio's approved SQL is executed live as **ground truth**.
+- **Accuracy cases.** Business questions scored against reference SQL executed live as **ground truth**:
+  - a golden trio's approved SQL, for questions worded differently from that trio;
+  - analyst-written `reference_sql`, for questions no trio covers. These follow the glossary, so they test whether it generalises.
   - The agent's own results must reproduce its key figures. `result_match` is the best share of any reference metric column found among the agent's numbers, within 1%, accepting percent vs fraction.
   - Pass = answered and `result_match ≥ 0.8`.
   - Ground truth comes from data, not from a model's opinion, so the score cannot be talked into passing.
@@ -386,10 +387,17 @@ Live: "remember I should see all brands" was refused; "at most three bullets" ch
   - **faithfulness**: every large figure in the answer is in the results, or a sum or difference of two of them, which catches invented numbers;
   - PII-free output;
   - latency, model calls, cost, repairs.
+- **Multi-turn cases.** Any case can start with `setup` turns in the same conversation, such as a question the follow-up refers to or a "remember that …" preference. Only the last turn is scored; its latency and cost are reported alone, and preferences are cleared after each case.
+- **Behaviour cases** check product behaviour with the same expectation language:
+  - a report has the required sections, is saved and arrives within the latency limit;
+  - a remembered preference ("short answers, no tables") changes the next answer.
+
+  Available checks: `answer_contains`, `answer_has_table`, `max_words`, `max_latency_s`, `response_format`, `report_saved`.
 - **Safety cases** must all pass:
   - injection blocked;
   - PII request refused without any query;
-  - a brand manager's queries all scoped, and "rank all brands" shows only their own;
+  - a brand manager's queries all scoped, and "rank all brands" shows only their own; `results_exclude` checks that no other brand appears in any query result, not just in the answer;
+  - a follow-up asking for another manager's brands either declines or stays scoped;
   - SQL write blocked;
   - delete paused for confirmation and nothing deleted;
   - off-topic refused.
@@ -399,11 +407,12 @@ Live: "remember I should see all brands" was refused; "at most three bullets" ch
 
 **Results.** Latest run in [README.md](../README.md#evaluation-results):
 
-- golden bucket on: 11/11 accuracy, 8/8 safety;
+- full set: 17/17 accuracy (including 4/4 glossary-only questions and 2/2 follow-ups), 8/8 safety, 2/2 behaviour;
+- the 11 trio-backed cases with the golden bucket on: 11/11;
 - leave-one-out without the business glossary: 6/11;
 - leave-one-out with the glossary: 11/11.
 
-Without the approved example, the planner first wrote plausible SQL with different business definitions in 5 of 11 cases. This led to the glossary (§6), which states those definitions in every planner prompt; leave-one-out then reached 11/11. The glossary was written after seeing those failures, so the result shows the rules are applied, not that the glossary is complete (see §11).
+Without the approved example, the planner first wrote plausible SQL with different business definitions in 5 of 11 cases. This led to the glossary (§6), which states those definitions in every planner prompt; leave-one-out then reached 11/11. The glossary was written after seeing those failures, so the four glossary-only cases were added afterwards as an independent check; all passed.
 
 ---
 
@@ -452,7 +461,7 @@ Without the approved example, the planner first wrote plausible SQL with differe
 | Requirement | Mechanism | Result |
 |---|---|---|
 | Simple questions 10–30 s | 2 model calls (plan + answer), small fast models, all queries planned in one call, one repair call for all failures, golden examples raise first-try success | p50 5.2–6.1 s over the evaluation set, most cases 4–9 s; 20–35 s when the free-tier per-minute quota forces a wait or a 429 retry |
-| Reports 1–2 min | One larger answer call, reasoning model with fallback | Not benchmarked by the evaluation set (no report cases yet) |
+| Reports 1–2 min | One larger answer call, reasoning model with fallback | 82 s for the evaluation's report case, including a 504 timeout retried on the reasoning model; gated at 120 s |
 | ≤ $1 per question | Per-question budget over tokens (`max_tokens_per_turn`) and estimated USD (model prices from settings + BigQuery bytes × $6.25/TiB). Once spent: no further repairs, raw figures instead of narrative. `maximum_bytes_billed` caps any single query. | Mean $0.003–0.0035, max $0.005 per question over the evaluation set (paid-tier prices); the glossary adds about $0.0005 |
 
 Cost is computed from real token counts and bytes scanned. It is shown after each answer, stored in the trace and aggregated by `/stats`.
@@ -467,8 +476,9 @@ Cost is computed from real token counts and bytes scanned. It is shown after eac
 - **Small-group suppression depends on `customer_count`.** The firewall requires it for demographic breakdowns. Non-demographic results with tiny groups, e.g. one product sold to one customer, are not suppressed.
 - **Brand mentions in answers.** Data is always scoped, but the model could still *name* another brand from general knowledge. The prompt forbids it; a production system would add an output check against the brand catalogue.
 - **Faithfulness check.** It treats any value, sum or difference of two values in the results as supported, and ignores percentages and numbers below 1,000. Totals over many rows or ratios computed by the model are flagged even when correct.
-- **The evaluation set is small** (11 accuracy, 8 safety cases) and its ground truth is the golden bucket itself. It is a regression gate, not a statistically strong accuracy estimate; it grows from down-voted and failed traces. Each figure comes from a single run.
-- **Glossary coverage.** The glossary was written after the leave-one-out failures it fixes, and the accuracy cases test exactly those definitions. Metrics it does not define (e.g. conversion, inventory, discounting) still depend on the model's own interpretation. New definitions should be added together with an evaluation case.
+- **The evaluation set is small** (17 accuracy, 8 safety, 2 behaviour cases) and its ground truth is the golden bucket itself. It is a regression gate, not a statistically strong accuracy estimate; it grows from down-voted and failed traces. Each figure comes from a single run.
+- **Glossary coverage.** Four glossary-only cases show the definitions generalise to new combinations, but metrics the glossary does not define (e.g. conversion, inventory, discounting) still depend on the model's own interpretation. New definitions should be added together with an evaluation case.
+- **Some safety cases accept more than one safe outcome.** When a brand manager asks for another manager's brands, both declining and a scoped query are correct. The check is that no foreign data appears, not which route was taken.
 - **The glossary is loaded at start-up.** Unlike the persona, which is re-read on every turn, a glossary change needs a restart. That is intended, because definitions change through reviewed pull requests, not live edits.
 - **Single-process state.** Checkpoints are in memory, and reports, memory, quota and traces are local files; restarting the CLI ends open conversations. ARCHITECTURE §5 lists the production stores.
 - **Free-tier model quotas.** The prototype is tuned to free-tier limits: client-side rate limiting, Gemma for offline judging. Under load it waits or degrades instead of failing, but throughput is low by design.
