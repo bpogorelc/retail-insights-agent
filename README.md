@@ -33,7 +33,7 @@ users).
 | Observability | Implemented | One JSON trace per turn (node timeline, model calls, cost, queries, safety events). Trace id in logs. `/trace`, `/stats`, `/rate`. |
 | Golden bucket | Implemented (seed set) | 12 analyst-style Question → SQL → Report trios. Embedding retrieval with a lexical fallback. Validation against the firewall and BigQuery. A business glossary (18 metric, period and dimension definitions) in every planner prompt, checked against the trios so the two cannot drift. |
 | Learning loop | Implemented + design | Per-user preference memory (screened). Up-voted answers exported as golden candidates for analyst review. |
-| QA / evaluation | Implemented | 251 offline tests, run by CI on every push. Live evaluation harness: 27 cases (accuracy against SQL ground truth, safety, behaviour), including multi-turn follow-ups and reports. |
+| QA / evaluation | Implemented | 264 offline tests, run by CI on every push. Live evaluation harness: 27 cases (accuracy against SQL ground truth, safety, behaviour), including multi-turn follow-ups and reports. |
 | Persona / tone | Implemented + design | Persona as config, re-read every turn. Quality gate (lint + behavioural fixtures + optional judge) with promote / rollback. AppConfig + validator Lambda in production. |
 
 ## Setup
@@ -138,7 +138,8 @@ python -m retail_agent.golden validate --execute
 # Export up-voted answers as golden candidates for analyst review
 python -m retail_agent.golden candidates --days 30
 
-# Persona quality gate: check a candidate, promote it if it passes, roll back
+# Persona quality gate: check a candidate, promote it if it passes, roll back.
+# A candidate is a copy of config/persona.yaml with the new tone and a higher `version`.
 python -m retail_agent.persona_gate check config/persona.candidate.yaml --promote
 python -m retail_agent.persona_gate rollback
 

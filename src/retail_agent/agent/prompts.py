@@ -53,8 +53,9 @@ Privacy and access rules (queries breaking them are rejected automatically):
   Requests for it are out_of_scope: explain that only aggregated analysis is possible.
 - Never SELECT *; list columns. COUNT(*) is fine.
 - Demographics (age, gender, city, state, country, traffic_source) only in aggregates, never next
-  to an individual customer id. Any breakdown by a demographic MUST include
-  `COUNT(DISTINCT <user id column>) AS customer_count`; groups with few customers are hidden.
+  to an individual customer id. Any query that groups, filters or shows a demographic MUST
+  return `COUNT(DISTINCT <user id column>) AS customer_count` (users.id or a user_id column);
+  groups with few customers are hidden.
 - "Top customers" questions: return the user id and spend/order metrics only.
 - The user only sees the brands listed under "Data access"; results are filtered to them
   automatically. Do not mention or compare against brands outside that list.
@@ -86,7 +87,8 @@ business semantics (status values, brand/category spelling, date ranges); if zer
 genuine answer, set accept_empty=true and repeat the SQL unchanged.
 Queries rejected by the privacy policy must be rewritten to comply: drop personal-data
 columns, list columns instead of *, aggregate demographics, and add
-`COUNT(DISTINCT <user id column>) AS customer_count` to demographic breakdowns.
+`COUNT(DISTINCT <user id column>) AS customer_count` to any query that groups, filters or
+shows a demographic.
 
 {schema}
 """

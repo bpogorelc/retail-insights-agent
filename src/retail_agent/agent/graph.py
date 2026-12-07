@@ -65,6 +65,7 @@ from retail_agent.golden import GoldenStore, examples_block, report_guidance
 from retail_agent.llm import ChatModel, LLMError, LLMResponse
 from retail_agent.memory import PreferenceStore
 from retail_agent.reports import Report, ReportStore
+from retail_agent.reports.store import MAX_LIST
 from retail_agent.safety.input_guard import check_input
 from retail_agent.safety.pii import scrub
 from retail_agent.safety.result_guard import guard_result
@@ -456,6 +457,8 @@ def build_graph(deps: AgentDeps, checkpointer=None):
         msg = f"Permanently deleted {n} report{'s' * (n != 1)}."
         if n < len(ids):
             msg += f" {len(ids) - n} had already been removed."
+        if len(ids) >= MAX_LIST:
+            msg += f" At most {MAX_LIST} reports are deleted at a time; ask again to delete any that remain."
         return {"answer": msg, "pending_delete": []}
 
     # -- execute -------------------------------------------------------------

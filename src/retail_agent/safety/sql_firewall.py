@@ -9,8 +9,11 @@ Checks (any violation rejects the query):
   4. No `*` expansion except COUNT(*), and no whole-row references such as
      TO_JSON_STRING(u), which would serialise every column of a row.
   5. Demographics are aggregate-only: a result may not show a customer id next
-     to a demographic attribute, and any query that groups by a demographic
-     must return `customer_count` so small groups can be suppressed downstream.
+     to a demographic attribute, and any query that uses a demographic at all
+     (grouping, filtering or showing it) must return
+     `COUNT(DISTINCT <customer id>) AS customer_count`, so small groups can be
+     suppressed downstream. The count expression itself is checked: a literal
+     or a COUNT(*) under that name would defeat the suppression.
 
 Then the query is rewritten (never trusted as written):
   * `users` is replaced by a PII-free projection, for every user. Even if a
@@ -88,7 +91,7 @@ class SQLFirewall:
         self._check_functions(tree)
         self._check_columns(tree, aliases)
         self._check_stars(tree)
-        self._check_demographics(tree)
+        self._check_demographics(tree, aliases)
 
         scoped = not user.unrestricted
         self._rewrite_tables(tree, cte_names, None if user.unrestricted else list(user.brands))
@@ -169,52 +172,54 @@ class SQLFirewall:
             return self._final_selects(tree.left) + self._final_selects(tree.right)
         return []
 
-    def _group_by_columns(self, select: exp.Select) -> list[exp.Column]:
-        group = select.args.get("group")
-        if not group:
-            return []
-        cols: list[exp.Column] = []
-        projections = select.expressions
-        for g in group.expressions:
-            if isinstance(g, exp.Literal) and g.is_int:  # GROUP BY 1, 2
-                idx = int(g.this) - 1
-                if 0 <= idx < len(projections):
-                    cols += list(projections[idx].find_all(exp.Column))
-            else:
-                cols += list(g.find_all(exp.Column))
-        return cols
+    @staticmethod
+    def _is_customer_id(col: exp.Column, aliases: dict[str, str]) -> bool:
+        """`user_id` (orders, order_items) or `id` of the users table, under any alias."""
+        name = col.name.lower()
+        if name in CUSTOMER_ID_NAMES:
+            return True
+        return name == "id" and aliases.get(col.table.lower()) == "users"
 
-    def _check_demographics(self, tree: exp.Expression) -> None:
+    def _valid_customer_count(self, projection: exp.Expression, aliases: dict[str, str]) -> bool:
+        node = projection.this if isinstance(projection, exp.Alias) else projection
+        if isinstance(node, exp.Column):
+            # Passed through from a subquery or CTE, where its definition is checked too.
+            return node.name.lower() == CUSTOMER_COUNT_ALIAS
+        if isinstance(node, exp.Count) and isinstance(node.this, exp.Distinct):
+            counted = node.this.expressions
+            return len(counted) == 1 and isinstance(counted[0], exp.Column) and self._is_customer_id(counted[0], aliases)
+        return False
+
+    def _check_demographics(self, tree: exp.Expression, aliases: dict[str, str]) -> None:
+        count_rule = (f"`COUNT(DISTINCT <customer id>) AS {CUSTOMER_COUNT_ALIAS}` "
+                      "(the customer id being users.id or a user_id column)")
+        # Every projection named customer_count, at any level, must really count customers.
+        for sel in tree.find_all(exp.Select):
+            for p in sel.expressions:
+                if p.alias_or_name.lower() == CUSTOMER_COUNT_ALIAS and not self._valid_customer_count(p, aliases):
+                    raise _policy(f"`{CUSTOMER_COUNT_ALIAS}` must be {count_rule}.")
+
         finals = self._final_selects(tree)
-
-        groups_by_demo = any(
-            c.name.lower() in self.demographic_names
-            for sel in tree.find_all(exp.Select)
-            for c in self._group_by_columns(sel)
-        )
         for sel in finals:
             out_cols = [c for p in sel.expressions for c in self._unaggregated_columns(p)]
-            out_names = {c.name.lower() for c in out_cols}
-            shows_demo = out_names & self.demographic_names
-            shows_customer = (out_names & CUSTOMER_ID_NAMES) or any(
-                c.name.lower() == "id" and c.table.lower() in ("u", "users") for c in out_cols
-            )
-            if shows_demo and shows_customer:
+            shows_demo = {c.name.lower() for c in out_cols} & self.demographic_names
+            if shows_demo and any(self._is_customer_id(c, aliases) for c in out_cols):
                 raise _policy(
                     f"Demographic fields ({', '.join(sorted(shows_demo))}) cannot be shown per customer. "
                     "Aggregate them instead (e.g. GROUP BY the demographic with counts and sums)."
                 )
-            if shows_demo:
-                groups_by_demo = True
 
-        if groups_by_demo:
-            has_count = any(
-                p.alias_or_name.lower() == CUSTOMER_COUNT_ALIAS for sel in finals for p in sel.expressions
+        # Grouping, filtering or showing by a demographic can narrow a result
+        # down to a handful of people, so any use needs the count.
+        uses_demo = any(c.name.lower() in self.demographic_names for c in tree.find_all(exp.Column))
+        if uses_demo:
+            has_count = finals and all(
+                any(p.alias_or_name.lower() == CUSTOMER_COUNT_ALIAS for p in sel.expressions) for sel in finals
             )
             if not has_count:
                 raise _policy(
-                    "Results broken down by demographics must include "
-                    f"`COUNT(DISTINCT <user id>) AS {CUSTOMER_COUNT_ALIAS}` so that small groups can be suppressed."
+                    f"Results that group, filter or show demographics must include {count_rule} "
+                    "so that small groups can be suppressed."
                 )
 
     # -------------------------------------------------------------- rewrite

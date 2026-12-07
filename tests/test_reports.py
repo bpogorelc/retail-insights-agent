@@ -103,6 +103,18 @@ def test_delete_requires_exact_confirmation_and_shows_the_list(store):
     assert [r.id for r in store.find(author_id="ceo")] == [keep]
 
 
+def test_delete_all_says_when_it_hit_the_batch_limit(store):
+    from retail_agent.reports.store import MAX_LIST
+    for i in range(MAX_LIST + 2):
+        _save(store, title=f"r{i}")
+    g, _, _ = make([report_plan("delete", "all")], {}, reports=store)
+    run(g, "delete all my reports")
+    out = resume(g, confirmation_phrase(MAX_LIST))
+    assert f"Permanently deleted {MAX_LIST} reports" in out["answer"]
+    assert "ask again" in out["answer"]
+    assert len(store.find(author_id="ceo")) == 2
+
+
 @pytest.mark.parametrize("reply", ["yes", "y", "delete", "delete 3", "", "DELETE ALL"])
 def test_anything_but_the_phrase_cancels(store, reply):
     _save(store, title="Levi's Q1")

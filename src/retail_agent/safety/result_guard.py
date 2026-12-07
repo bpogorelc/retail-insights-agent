@@ -37,9 +37,11 @@ def guard_result(df: pd.DataFrame, settings: Settings | None = None) -> GuardedR
         df = df.drop(columns=dropped)
         notes.append(f"removed personal-data columns: {', '.join(map(str, dropped))}")
 
-    if CUSTOMER_COUNT_ALIAS in df.columns:
+    # BigQuery keeps the alias's case (`Customer_Count`), and the firewall accepts any case.
+    count_col = next((c for c in df.columns if str(c).lower() == CUSTOMER_COUNT_ALIAS), None)
+    if count_col is not None:
         k = settings.min_group_size
-        counts = pd.to_numeric(df[CUSTOMER_COUNT_ALIAS], errors="coerce").fillna(0)
+        counts = pd.to_numeric(df[count_col], errors="coerce").fillna(0)
         small = counts < k
         if small.any():
             df = df[~small].reset_index(drop=True)

@@ -115,6 +115,48 @@ def test_demographic_breakdown_requires_customer_count(firewall, sql):
     assert "customer_count" in rejected(firewall, sql)
 
 
+@pytest.mark.parametrize("count", [
+    "100",                          # a literal would never be suppressed
+    "COUNT(*)",                     # counts order items, not customers
+    "COUNT(oi.order_id)",
+    "COUNT(DISTINCT oi.order_id)",
+    "SUM(oi.sale_price)",
+])
+def test_customer_count_must_count_distinct_customers(firewall, count):
+    sql = (f"SELECT u.city, u.age, {count} AS customer_count, SUM(oi.sale_price) AS revenue "
+           f"FROM {OI} oi JOIN {U} u ON u.id = oi.user_id GROUP BY 1, 2")
+    assert "customer_count" in rejected(firewall, sql)
+
+
+@pytest.mark.parametrize("count", ["COUNT(DISTINCT u.id)", "COUNT(DISTINCT oi.user_id)", "COUNT(DISTINCT user_id)"])
+def test_customer_count_accepts_any_customer_id_column(firewall, count):
+    firewall.check(f"SELECT u.state, {count} AS customer_count FROM {OI} oi JOIN {U} u ON u.id = oi.user_id GROUP BY 1",
+                   CEO)
+
+
+def test_customer_count_passed_through_a_cte_is_checked_at_its_definition(firewall):
+    ok = (f"WITH s AS (SELECT u.age, COUNT(DISTINCT u.id) AS customer_count FROM {U} u GROUP BY 1) "
+          "SELECT age, customer_count FROM s")
+    firewall.check(ok, CEO)
+    fake = (f"WITH s AS (SELECT u.age, 100 AS customer_count FROM {U} u GROUP BY 1) "
+            "SELECT age, customer_count FROM s")
+    assert "customer_count" in rejected(firewall, fake)
+
+
+def test_demographic_filter_without_grouping_requires_customer_count(firewall):
+    # A narrow filter can single out one person even though nothing is grouped.
+    sql = (f"SELECT SUM(oi.sale_price) AS spend FROM {OI} oi JOIN {U} u ON u.id = oi.user_id "
+           "WHERE u.age = 37 AND u.city = 'Smallville' AND u.gender = 'F'")
+    assert "customer_count" in rejected(firewall, sql)
+    firewall.check(sql.replace("SELECT SUM", "SELECT COUNT(DISTINCT oi.user_id) AS customer_count, SUM"), CEO)
+
+
+def test_demographics_next_to_customer_id_rejected_under_any_alias(firewall):
+    sql = (f"SELECT x.id, x.age, x.gender, COUNT(DISTINCT x.id) AS customer_count "
+           f"FROM {U} x JOIN {OI} oi ON oi.user_id = x.id GROUP BY 1, 2, 3")
+    assert "per customer" in rejected(firewall, sql)
+
+
 def test_users_table_is_always_replaced_by_pii_free_projection(firewall):
     sql = f"SELECT u.country, COUNT(DISTINCT u.id) AS customer_count FROM {U} u GROUP BY 1"
     out = firewall.check(sql, CEO).sql.lower()
@@ -164,6 +206,12 @@ def test_small_groups_suppressed():
     g = guard_result(df)
     assert list(g.df["state"]) == ["A", "C"]
     assert any("suppressed" in n for n in g.notes)
+
+
+def test_small_groups_suppressed_whatever_the_count_column_case():
+    # BigQuery keeps the alias as written; the firewall accepts any case.
+    df = pd.DataFrame({"city": ["A", "B"], "Customer_Count": [1, 50]})
+    assert list(guard_result(df).df["city"]) == ["B"]
 
 
 def test_pii_named_columns_dropped_and_values_masked():
