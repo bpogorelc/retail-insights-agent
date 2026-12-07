@@ -19,6 +19,7 @@ from collections.abc import Callable
 
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.table import Table
@@ -42,6 +43,30 @@ console = Console()
 
 STATUS_STYLE = {"ok": "green", "empty_ok": "yellow", "empty": "yellow", "error": "red", "pending": "dim"}
 
+# /help, grouped for business users: everyday commands first, then the ones
+# that show how an answer was produced.
+HELP_SECTIONS: list[tuple[str, list[str]]] = [
+    ("Everyday", ["/examples", "/reports", "/memory", "/forget", "/new", "/whoami", "/exit"]),
+    ("Behind the answer", ["/sql", "/trace", "/rate", "/schema", "/persona", "/stats", "/user", "/help"]),
+]
+
+
+def example_questions(user: User) -> list[str]:
+    """Starter questions shown at sign-in, worded for the user's own data scope."""
+    if user.unrestricted:
+        brand_question = "Which brands grew fastest this year compared with the same period last year?"
+    elif len(user.brands) >= 2:
+        a, b = user.brands[0], user.brands[1]
+        brand_question = f"Compare {a} and {b}: revenue, orders and return rate over the last 12 months."
+    else:
+        brand_question = "How did my brand's revenue and orders develop over the last 12 months?"
+    return [
+        "How did revenue develop month by month over the last 12 months?",
+        brand_question,
+        "Which countries bring the most revenue per customer?",
+        "Create a report on last quarter's performance with action items for next quarter.",
+    ]
+
 
 class ChatSession:
     def __init__(self, user: User) -> None:
@@ -57,21 +82,23 @@ class ChatSession:
         self.thread_id = self._new_thread()
         self.last_turn: dict | None = None
         self.commands: dict[str, tuple[Callable[[list[str]], None], str]] = {
-            "/help": (self.cmd_help, "Show this help"),
-            "/whoami": (self.cmd_whoami, "Show the current user and data scope"),
-            "/user": (self.cmd_user, "Switch user (starts a new conversation): /user <id>"),
+            "/examples": (self.cmd_examples, "Example questions; type a number to ask one"),
+            "/reports": (self.cmd_reports, "Your saved reports (ask in chat to open, save or delete one)"),
+            "/memory": (self.cmd_memory, "What I remember about how you like your answers"),
+            "/forget": (self.cmd_forget, "Forget one of those: /forget <number>"),
             "/new": (self.cmd_new, "Start a new conversation"),
-            "/sql": (self.cmd_sql, "Show the queries behind the last answer"),
-            "/schema": (self.cmd_schema, "Show available tables or one table: /schema [table]"),
-            "/persona": (self.cmd_persona, "Show the active report persona"),
-            "/reports": (self.cmd_reports, "List your saved reports (ask in chat to open or delete)"),
-            "/trace": (self.cmd_trace, "Show how the last answer was produced: /trace [trace id]"),
-            "/stats": (self.cmd_stats, "Usage, quality and cost metrics: /stats [days, default 7]"),
-            "/rate": (self.cmd_rate, "Rate the last answer: /rate up|down [comment]"),
-            "/memory": (self.cmd_memory, "Show the preferences I remember for you"),
-            "/forget": (self.cmd_forget, "Forget a saved preference: /forget <number>"),
+            "/whoami": (self.cmd_whoami, "Who you are signed in as, and which brands you can see"),
             "/exit": (self.cmd_exit, "Leave the chat"),
+            "/sql": (self.cmd_sql, "The database queries behind the last answer"),
+            "/trace": (self.cmd_trace, "How the last answer was produced: steps, time, cost"),
+            "/rate": (self.cmd_rate, "Tell us if the last answer helped: /rate up|down [comment]"),
+            "/schema": (self.cmd_schema, "What data is available: /schema [table]"),
+            "/persona": (self.cmd_persona, "The house style used for answers and reports"),
+            "/stats": (self.cmd_stats, "Usage, quality and cost over recent days: /stats [days]"),
+            "/user": (self.cmd_user, "Switch user (starts a new conversation): /user <id>"),
+            "/help": (self.cmd_help, "Show this help"),
         }
+        self.examples = example_questions(user)
 
     def _new_thread(self) -> str:
         return f"{self.user.user_id}-{uuid.uuid4().hex[:8]}"
@@ -87,10 +114,18 @@ class ChatSession:
 
     # -- commands ---------------------------------------------------------
     def cmd_help(self, _: list[str]) -> None:
-        t = Table(show_header=False, box=None)
-        for name, (_, desc) in self.commands.items():
-            t.add_row(f"[bold cyan]{name}[/]", desc)
-        console.print(t)
+        console.print("Ask any question about sales, products, orders or customers in plain English, "
+                      "or ask for a report. Commands:")
+        for title, names in HELP_SECTIONS:
+            t = Table(show_header=False, box=None, title=f"[bold]{title}[/]", title_justify="left")
+            for name in names:
+                t.add_row(f"[bold cyan]{name}[/]", escape(self.commands[name][1]))  # keeps "[days]" visible
+            console.print(t)
+
+    def cmd_examples(self, _: list[str]) -> None:
+        console.print("[bold]Try one of these[/] (type its number, or ask in your own words):")
+        for i, q in enumerate(self.examples, 1):
+            console.print(f"  [bold cyan]{i}[/]  {q}")
 
     def cmd_whoami(self, _: list[str]) -> None:
         brands = "all brands" if self.user.unrestricted else ", ".join(self.user.brands) or "none"
@@ -105,6 +140,7 @@ class ChatSession:
             console.print(f"Known users: {', '.join(users)}")
             return
         self.user = users[args[0]]
+        self.examples = example_questions(self.user)
         # Never carry one user's conversation into another user's session.
         self.thread_id = self._new_thread()
         self.last_turn = None
@@ -295,6 +331,9 @@ class ChatSession:
                 return
             entry[0](args)
             return
+        if text.isdigit() and 1 <= int(text) <= len(self.examples):
+            text = self.examples[int(text) - 1]
+            console.print(f"[dim]you asked: {text}[/]")
         self.chat(text)
 
     def chat(self, text: str) -> None:
@@ -434,10 +473,12 @@ def main(argv: list[str] | None = None) -> int:
     console.print(
         Panel.fit(
             f"Retail Insights Agent v{__version__}\n"
-            f"Signed in as [bold]{session.user.display_name}[/]. Type /help for commands.",
+            f"Signed in as [bold]{session.user.display_name}[/]. Ask anything about sales, products, "
+            "orders or customers.\nType /help for commands.",
             border_style="cyan",
         )
     )
+    session.cmd_examples([])
 
     while True:
         try:
