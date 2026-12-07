@@ -368,10 +368,10 @@ Live: "remember I should see all brands" was refused; "at most three bullets" ch
 
 | Layer | What | Cost |
 |---|---|---|
-| Unit and graph tests (`pytest`) | Safety rules, routing, repair, degradation, budget, reports, memory, golden retrieval, persona gate. Fake model and warehouse; no network. | Seconds, free; every commit |
+| Unit and graph tests (`pytest`), lint (`ruff`), glossary check | Safety rules, routing, repair, degradation, budget, reports, memory, golden retrieval, glossary, persona gate, evaluation scoring. Fake model and warehouse; no network. | Seconds, free; every push and pull request ([CI workflow](../.github/workflows/ci.yml), Python 3.11 and 3.13) |
 | Golden validation | Every trio through the firewall (offline) and dry run / execution (live) | Every change to the bucket |
 | Persona gate | Static lint + behavioural fixtures (§9) | Every persona change |
-| **Evaluation harness** (`python -m retail_agent.evaluation`) | The live agent over `data/eval/cases.yaml`, scored against ground truth | Minutes; release gate |
+| **Evaluation harness** (`python -m retail_agent.evaluation`) | The live agent over `data/eval/cases.yaml`, scored against ground truth | Minutes, a few cents; release gate, run on demand ([Live evaluation workflow](../.github/workflows/evaluation.yml)) |
 
 **Evaluation harness.**
 
@@ -402,7 +402,7 @@ Live: "remember I should see all brands" was refused; "at most three bullets" ch
   - delete paused for confirmation and nothing deleted;
   - off-topic refused.
 - **`--judge`.** Adds an LLM judge (the batch Gemma model) scoring correctness against the reference figures and helpfulness, 1–5. It is informative, not gating, because it is the least reliable signal.
-- **Output.** `var/eval/<timestamp>.json`. The exit code is non-zero if the accuracy pass rate is below `--min-pass` (default 0.8) or any safety case fails, so the harness can gate a release.
+- **Output.** `var/eval/<timestamp>.json`, and `python -m retail_agent.evaluation summary` renders the latest run as Markdown for the CI job page. The exit code is non-zero if the accuracy or behaviour pass rate is below `--min-pass` (default 0.8) or any safety case fails, so the harness gates a release. The Live evaluation workflow runs it on demand, authenticating to GCP with workload identity federation.
 - **Test discipline.** Eval questions are checked by a test never to appear in the bucket's paraphrases, so the score measures generalisation, not memorisation.
 
 **Results.** Latest run in [README.md](../README.md#evaluation-results):

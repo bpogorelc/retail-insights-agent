@@ -18,3 +18,18 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["var"]
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, import order, bugbear, pyupgrade, blind except
+select = ["E", "W", "F", "I", "B", "UP", "BLE"]
+ignore = [
+  "E501",   # long regexes and messages read better unwrapped; 120 is the target, not a gate
+  "UP017",  # datetime.UTC vs timezone.utc: equivalent, kept for readability
+  "UP042",  # (str, Enum) kept: StrEnum changes str() output used in logs and traces
+  "B905",   # zip() over lists of equal length by construction
+]

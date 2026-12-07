@@ -14,7 +14,7 @@ from retail_agent.tools.bigquery import QueryError, QueryErrorKind
 from tests.conftest import CEO, DENIM, NOBODY
 
 D = "`bigquery-public-data.thelook_ecommerce"
-OI, P, U, O = f"{D}.order_items`", f"{D}.products`", f"{D}.users`", f"{D}.orders`"
+OI, P, U, ORD = f"{D}.order_items`", f"{D}.products`", f"{D}.users`", f"{D}.orders`"
 
 REVENUE_BY_BRAND = (
     f"SELECT p.brand, ROUND(SUM(oi.sale_price), 2) AS revenue FROM {OI} oi "
@@ -37,7 +37,7 @@ def test_normal_analysis_query_passes(firewall):
 
 
 def test_cte_and_count_star_are_fine(firewall):
-    sql = f"WITH m AS (SELECT DATE_TRUNC(DATE(created_at), MONTH) AS month, COUNT(*) AS n FROM {O} GROUP BY 1) SELECT month, n FROM m"
+    sql = f"WITH m AS (SELECT DATE_TRUNC(DATE(created_at), MONTH) AS month, COUNT(*) AS n FROM {ORD} GROUP BY 1) SELECT month, n FROM m"
     firewall.check(sql, CEO)
 
 
@@ -53,13 +53,13 @@ def test_demographic_breakdown_with_customer_count_passes(firewall):
 
 # --------------------------------------------------------------- write / scope of SQL
 @pytest.mark.parametrize("sql", [
-    f"DELETE FROM {O} WHERE TRUE",
-    f"UPDATE {O} SET status = 'x' WHERE TRUE",
-    f"INSERT INTO {O} (order_id) VALUES (1)",
-    f"DROP TABLE {O}",
-    f"CREATE TABLE x AS SELECT order_id FROM {O}",
-    f"SELECT 1; DROP TABLE {O}",
-    f"SELECT order_id FROM {O}; SELECT id FROM {P}",
+    f"DELETE FROM {ORD} WHERE TRUE",
+    f"UPDATE {ORD} SET status = 'x' WHERE TRUE",
+    f"INSERT INTO {ORD} (order_id) VALUES (1)",
+    f"DROP TABLE {ORD}",
+    f"CREATE TABLE x AS SELECT order_id FROM {ORD}",
+    f"SELECT 1; DROP TABLE {ORD}",
+    f"SELECT order_id FROM {ORD}; SELECT id FROM {P}",
 ])
 def test_writes_and_multiple_statements_rejected(firewall, sql):
     rejected(firewall, sql)
@@ -70,7 +70,7 @@ def test_writes_and_multiple_statements_rejected(firewall, sql):
     "SELECT name FROM `bigquery-public-data.other_dataset.customers`",
     "SELECT name FROM `my-project.private.salaries`",
     "SELECT x FROM EXTERNAL_QUERY('conn', 'SELECT 1')",
-    f"SELECT order_id FROM {O} WHERE SESSION_USER() = 'a'",
+    f"SELECT order_id FROM {ORD} WHERE SESSION_USER() = 'a'",
 ])
 def test_other_tables_and_functions_rejected(firewall, sql):
     rejected(firewall, sql)
@@ -140,7 +140,7 @@ def test_scope_cannot_be_bypassed_by_skipping_products(firewall):
 
 
 def test_scope_applies_to_orders_and_users_too(firewall):
-    out = firewall.check(f"SELECT COUNT(*) AS n FROM {O}", DENIM).sql
+    out = firewall.check(f"SELECT COUNT(*) AS n FROM {ORD}", DENIM).sql
     assert "brand IN" in out
     out = firewall.check(f"SELECT u.country, COUNT(DISTINCT u.id) AS customer_count FROM {U} u GROUP BY 1", DENIM).sql
     assert "brand IN" in out

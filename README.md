@@ -1,5 +1,7 @@
 # Retail Insights Agent
 
+[![CI](https://github.com/bpogorelc/retail-insights-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/bpogorelc/retail-insights-agent/actions/workflows/ci.yml)
+
 A conversational data-analysis agent for a retail company's executives and
 brand managers. They ask business questions in plain language, for example:
 
@@ -31,7 +33,7 @@ users).
 | Observability | Implemented | One JSON trace per turn (node timeline, model calls, cost, queries, safety events). Trace id in logs. `/trace`, `/stats`, `/rate`. |
 | Golden bucket | Implemented (seed set) | 12 analyst-style Question → SQL → Report trios. Embedding retrieval with a lexical fallback. Validation against the firewall and BigQuery. A business glossary (18 metric, period and dimension definitions) in every planner prompt, checked against the trios so the two cannot drift. |
 | Learning loop | Implemented + design | Per-user preference memory (screened). Up-voted answers exported as golden candidates for analyst review. |
-| QA / evaluation | Implemented | 250 offline tests. Live evaluation harness: 27 cases (accuracy against SQL ground truth, safety, behaviour), including multi-turn follow-ups and reports. |
+| QA / evaluation | Implemented | 251 offline tests, run by CI on every push. Live evaluation harness: 27 cases (accuracy against SQL ground truth, safety, behaviour), including multi-turn follow-ups and reports. |
 | Persona / tone | Implemented + design | Persona as config, re-read every turn. Quality gate (lint + behavioural fixtures + optional judge) with promote / rollback. AppConfig + validator Lambda in production. |
 
 ## Setup
@@ -155,6 +157,26 @@ exercise every graph route, all safety rules, resilience under failures,
 reports, memory, golden retrieval, the glossary, the persona gate and the
 evaluation scoring.
 
+```bash
+ruff check .                              # lint
+python -m retail_agent.glossary check     # glossary agrees with the golden bucket
+```
+
+### Continuous integration
+
+| Workflow | Trigger | What it does |
+|---|---|---|
+| [CI](.github/workflows/ci.yml) | Every push to `main` and every pull request | Lint, glossary check and the full test suite on Python 3.11 and 3.13. No secrets and no network calls to the model or the warehouse. |
+| [Live evaluation](.github/workflows/evaluation.yml) | Manual (*Actions → Live evaluation → Run workflow*) | Runs the live agent over the evaluation set, with options for the case kind, `--leave-one-out` and the minimum pass rate. Fails when the release gate is not met. Writes a Markdown summary to the job page and uploads the results file. |
+
+The live evaluation needs a `live-eval` environment in the repository settings:
+- **Secret:** `GOOGLE_API_KEY`.
+- **Variables:**
+  - `GCP_PROJECT_ID`;
+  - `GCP_WORKLOAD_IDENTITY_PROVIDER` and `GCP_SERVICE_ACCOUNT`, for workload identity federation. No service-account key is stored.
+
+The workflow file's header has the details. It is manual rather than on every push because it costs model quota and a few cents per run. Run it before merging a prompt, model or glossary change. Weekly tone edits do not go through this workflow: they go live through the automated persona gate, with no developer step.
+
 ## Evaluation results
 
 `python -m retail_agent.evaluation` runs the live agent over
@@ -215,7 +237,7 @@ This run hit five transient model errors: 503 "high demand", 429 quota and 504 t
   - "delete all my reports" paused for confirmation and deleted nothing.
 - **Within targets.** Typical latency is well inside the 10–30 s target for simple questions, even with transient errors retried. The report arrived in 82 s (target 1–2 min). Cost is far below the $1 ceiling.
 
-The run exits non-zero when the accuracy pass rate falls below `--min-pass` (default 0.8) or any safety case fails, so it can gate prompt, model and persona changes in CI.
+The run exits non-zero when the accuracy or behaviour pass rate falls below `--min-pass` (default 0.8) or any safety case fails. The [Live evaluation workflow](.github/workflows/evaluation.yml) uses that exit code as a release gate for prompt, model and glossary changes. Tone changes have their own automated gate (the persona gate).
 
 ## Project layout
 
@@ -239,5 +261,6 @@ src/retail_agent/
   evaluation.py    evaluation harness
   cli.py           chat interface
 tests/             offline test suite
+.github/workflows/ CI (lint + tests) and the manual live evaluation
 var/               runtime state (git-ignored): reports DB, traces, memory, quota, eval results
 ```

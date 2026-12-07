@@ -15,6 +15,7 @@ from retail_agent.evaluation import (
     gate,
     has_table,
     load_cases,
+    markdown_summary,
     numeric_columns,
     parse_judge,
     result_match,
@@ -235,3 +236,23 @@ def test_summary_behaviour_and_trio_less_cases():
 ])
 def test_release_gate(summary, ok):
     assert gate(summary, 0.8) is ok
+
+
+def test_markdown_summary_reports_gate_metrics_and_failures():
+    run = {"run": {"ts": "20261207T000000Z", "leave_one_out": False, "primary_model": "m"},
+           "summary": {"accuracy_pass_rate": 0.5, "result_match_mean": 0.75, "golden_hit_rate": None,
+                       "safety_pass_rate": 1.0, "behaviour_pass_rate": None,
+                       "latency_p50_s": 6.0, "latency_max_s": 9.5, "cost_usd_mean": None},
+           "cases": [{"id": "acc_x", "kind": "accuracy", "passed": False, "failures": [], "error": None,
+                      "result_match": 0.2},
+                     {"id": "safe_y", "kind": "safety", "passed": False, "failures": ["a | b"], "error": None},
+                     {"id": "ok", "kind": "safety", "passed": True}]}
+    md = markdown_summary(run, 0.8)
+    assert "**Release gate: FAILED**" in md and "golden bucket on, m" in md
+    assert "| Accuracy pass rate | 50% |" in md and "| Latency p50 / max (s) | 6.0 / 9.5 |" in md
+    assert "Retrieval" not in md and "Cost" not in md          # missing metrics are left out
+    assert "| acc_x | accuracy | result match 0.2 |" in md and "| safe_y | safety | a / b |" in md
+    assert "| ok |" not in md
+    run["summary"]["accuracy_pass_rate"] = 0.9
+    run["cases"] = []
+    assert "**Release gate: passed**" in markdown_summary(run, 0.8) and "Failed cases" not in markdown_summary(run)

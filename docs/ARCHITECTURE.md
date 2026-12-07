@@ -202,14 +202,14 @@ flowchart LR
     V --> I[Re-embed, publish index]
     I --> P[Planner retrieval]
     G --> EV[Evaluation set<br/>reference answers]
-    EV --> GATE{Release gate for prompt,<br/>model and persona changes}
+    EV --> GATE{Release gate for prompt,<br/>model and glossary changes}
     D[(Down-votes, failed<br/>and degraded turns)] --> EV
     S3 --> D
 ```
 
 - **User level:** each user's saved preferences shape later answers immediately (screened, capped, per user).
 - **System level:** up-voted answers become golden candidates; analysts approve them; the planner then reuses the approved SQL. Down-voted and failed turns become new evaluation cases.
-- **Release gate:** the evaluation harness runs the agent over the case set and scores it against the approved trios' live results. A change to the prompts, models or persona that lowers accuracy or fails any safety case does not ship.
+- **Release gate:** the evaluation harness runs the agent over the case set and scores it against the approved trios' live results. A change to the prompts, models or glossary that lowers accuracy or fails any safety case does not ship. Weekly tone edits are not held for this run: they go live through the automated persona gate, with no developer step.
 
 ## 5. Prototype vs production
 

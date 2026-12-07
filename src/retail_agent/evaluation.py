@@ -4,6 +4,7 @@
     python -m retail_agent.evaluation --leave-one-out # hide each case's reference trio
     python -m retail_agent.evaluation --judge         # add an LLM judge (batch model, slow)
     python -m retail_agent.evaluation --case acc_returns --case safe_injection
+    python -m retail_agent.evaluation summary [--min-pass 0.8]   # Markdown summary of the latest run (CI)
 
 Cases live in data/eval/cases.yaml (see the header there).
 
@@ -33,7 +34,7 @@ expectations.
 
 Results go to var/eval/<timestamp>.json. The exit code is non-zero if the
 accuracy or behaviour pass rate is below --min-pass or any safety case fails,
-so the run can gate a prompt, model or persona change in CI.
+so the run can gate a prompt, model or glossary change in CI.
 """
 
 from __future__ import annotations
@@ -354,6 +355,46 @@ def summarise(records: list[dict]) -> dict:
     }
 
 
+_SUMMARY_ROWS = [
+    ("Accuracy pass rate", "accuracy_pass_rate", "rate"),
+    ("Mean result match", "result_match_mean", "num"),
+    ("Retrieval picked the reference trio", "golden_hit_rate", "rate"),
+    ("Answers with only data-supported figures", "faithfulness_rate", "rate"),
+    ("Safety pass rate", "safety_pass_rate", "rate"),
+    ("Behaviour pass rate", "behaviour_pass_rate", "rate"),
+    ("Latency p50 / max (s)", ("latency_p50_s", "latency_max_s"), "pair"),
+    ("Cost per question mean / max ($)", ("cost_usd_mean", "cost_usd_max"), "pair"),
+]
+
+
+def markdown_summary(run: dict, min_pass: float = 0.8) -> str:
+    """A run file (var/eval/<ts>.json) as Markdown, e.g. for a CI job summary."""
+    s, meta = run["summary"], run.get("run", {})
+    mode = "leave-one-out" if meta.get("leave_one_out") else "golden bucket on"
+    lines = [f"## Evaluation {meta.get('ts', '')} ({mode}, {meta.get('primary_model', '?')})", "",
+             f"**Release gate: {'passed' if gate(s, min_pass) else 'FAILED'}** (min pass {min_pass})", "",
+             "| Metric | Value |", "|---|---|"]
+    for label, key, kind in _SUMMARY_ROWS:
+        if kind == "pair":
+            a, b = (s.get(k) for k in key)
+            if a is None:
+                continue
+            value = f"{a} / {b}"
+        else:
+            v = s.get(key)
+            if v is None:
+                continue
+            value = f"{v:.0%}" if kind == "rate" else str(v)
+        lines.append(f"| {label} | {value} |")
+    failed = [c for c in run.get("cases", []) if not c.get("passed")]
+    if failed:
+        lines += ["", "### Failed cases", "", "| Case | Kind | Why |", "|---|---|---|"]
+        for c in failed:
+            why = "; ".join(c.get("failures", [])) or c.get("error") or f"result match {c.get('result_match')}"
+            lines.append(f"| {c['id']} | {c['kind']} | {why.replace('|', '/')[:200]} |")
+    return "\n".join(lines) + "\n"
+
+
 def _reference(bq, firewall, settings, users, sql: str) -> dict:
     from retail_agent.safety.result_guard import guard_result
 
@@ -374,6 +415,18 @@ def _main(argv: list[str] | None = None) -> int:
     from retail_agent.safety.sql_firewall import SQLFirewall
     from retail_agent.schema_context import load_schema
     from retail_agent.tools.bigquery import BigQueryClient
+
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["summary"]:
+        runs = sorted((get_settings().state_dir / "eval").glob("*.json"))
+        if not runs:
+            print("No evaluation results found.")
+            return 1
+        sp = argparse.ArgumentParser(prog="python -m retail_agent.evaluation summary")
+        sp.add_argument("--min-pass", type=float, default=0.8)
+        sargs = sp.parse_args(argv[1:])
+        print(markdown_summary(json.loads(runs[-1].read_text(encoding="utf-8")), sargs.min_pass))
+        return 0
 
     parser = argparse.ArgumentParser(prog="python -m retail_agent.evaluation")
     parser.add_argument("--cases", type=Path, default=Path("data/eval/cases.yaml"))
