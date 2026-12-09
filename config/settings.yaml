@@ -31,7 +31,7 @@ llm:
     gemini-embedding-2:    {rpm: 100, rpd: 1000}
   temperature: 0.1
   request_timeout_s: 60
-  max_retries: 3              # attempts per model for transient errors (429/5xx/timeouts)
+  max_retries: 3              # attempts per model for transient errors (429/500/502/503); a timeout moves to the next model
   max_wait_s: 20              # longest wait for a per-minute slot before trying another model
   breaker_failures: 3         # consecutive failures that open a model's circuit breaker
   breaker_cooldown_s: 60      # how long an open breaker refuses calls

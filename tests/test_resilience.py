@@ -104,7 +104,9 @@ def test_circuit_breaker_lifecycle():
     (APIError(503, "UNAVAILABLE"), ErrorKind.TRANSIENT, None),
     (APIError(404, "model not found"), ErrorKind.MODEL, None),
     (APIError(400, "invalid argument"), ErrorKind.MODEL, None),
-    (TimeoutError("read timeout"), ErrorKind.TRANSIENT, None),
+    (APIError(504, "DEADLINE_EXCEEDED"), ErrorKind.TIMEOUT, None),
+    (TimeoutError("read timeout"), ErrorKind.TIMEOUT, None),
+    (ConnectionError("connection reset"), ErrorKind.TRANSIENT, None),
     (ValueError("invalid JSON"), ErrorKind.MODEL, None),
 ])
 def test_classify_llm_error(exc, kind, delay):
@@ -157,6 +159,14 @@ def test_unavailable_reasoning_model_degrades_to_primary_without_retries():
     r, calls, _ = router({R: [APIError(404, "not found")]})
     resp = r.generate("q", model=R)
     assert calls == [R, P] and resp.model == P and resp.fallbacks == 1
+
+
+def test_slow_reasoning_model_falls_back_after_one_timeout():
+    # Regression: a 504 on the report model was retried on the same model, so two
+    # 60 s timeouts pushed a report past its 2-minute target.
+    r, calls, clk = router({R: [APIError(504, "DEADLINE_EXCEEDED"), "ok"]})
+    resp = r.generate("q", model=R)
+    assert calls == [R, P] and resp.model == P and resp.fallbacks == 1 and clk.slept == []
 
 
 def test_full_minute_bucket_uses_fallback_instead_of_waiting():

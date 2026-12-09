@@ -33,7 +33,7 @@ users).
 | Observability | Implemented | One JSON trace per turn (node timeline, model calls, cost, queries, safety events). Trace id in logs. `/trace`, `/stats`, `/rate`. |
 | Golden bucket | Implemented (seed set) | 12 analyst-style Question → SQL → Report trios. Embedding retrieval with a lexical fallback. Validation against the firewall and BigQuery. A business glossary (18 metric, period and dimension definitions) in every planner prompt, checked against the trios so the two cannot drift. |
 | Learning loop | Implemented + design | Per-user preference memory (screened). Up-voted answers exported as golden candidates for analyst review. |
-| QA / evaluation | Implemented | 268 offline tests, run by CI on every push. Live evaluation harness: 27 cases (accuracy against SQL ground truth, safety, behaviour), including multi-turn follow-ups and reports. |
+| QA / evaluation | Implemented | 272 offline tests, run by CI on every push. Live evaluation harness: 27 cases (accuracy against SQL ground truth, safety, behaviour), including multi-turn follow-ups and reports. |
 | Persona / tone | Implemented + design | Persona as config, re-read every turn. Quality gate (lint + behavioural fixtures + optional judge) with promote / rollback. AppConfig + validator Lambda in production. |
 
 ## Setup

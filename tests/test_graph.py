@@ -175,6 +175,20 @@ def test_history_carries_across_turns_in_same_thread_only():
     assert "hello" not in llm.calls[2]["prompt"]
 
 
+def test_follow_up_offer_at_the_end_of_a_long_answer_reaches_the_next_plan():
+    # Regression: history kept only the start of an answer, so after a long answer a
+    # "yes" no longer saw the suggested follow-up question at its end.
+    offer = "Would you like to analyze the product categories driving spend in Washington?"
+    long_answer = "Washington leads.\n\n" + "| state | revenue |\n" * 200 + "\n" + offer
+    g, llm, wh = make([analysis_plan("SELECT revenue"), long_answer,
+                       Plan(intent="smalltalk", standalone_question="q", reply="ok")],
+                      {"revenue": REVENUE})
+    run(g, "revenue per customer by US state", thread="a")
+    run(g, "yes", thread="a")
+    planner_prompt = llm.calls[2]["prompt"]
+    assert offer in planner_prompt and "Washington leads." in planner_prompt
+
+
 def test_report_uses_reasoning_model():
     plan = analysis_plan("SELECT revenue")
     plan.response_format = "report"

@@ -197,8 +197,9 @@ Live:
   - Day counters are persisted, so a restart does not forget a spent quota.
 - **Circuit breakers** per model and for BigQuery: closed → open after N consecutive failures → half-open after a cooldown.
 - **Retries** (tenacity) for transient errors only, with exponential backoff that honours the provider's `retryDelay`.
-  - Errors are classified as transient, daily quota or model error.
+  - Errors are classified as transient, timeout, daily quota or model error.
   - A daily-quota 429 is never retried.
+  - A timeout (504 `DEADLINE_EXCEEDED`, read timeout) is not retried on the same model either: a second attempt costs another full timeout. The request moves on to the next, faster model, so a slow reasoning model cannot push a report past its 2-minute target.
 - **Model router.** Tries the requested model, then the primary, then the fallback, with models that are ready right now first.
 - **Graceful degradation in every node.**
   - Planner down → a clear message.

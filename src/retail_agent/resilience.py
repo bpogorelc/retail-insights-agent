@@ -193,6 +193,8 @@ class ErrorKind(str, Enum):
     TRANSIENT = "transient"      # retry the same model after a short backoff
     DAILY_QUOTA = "daily_quota"  # switch model for the rest of the day
     MODEL = "model"              # this model can't serve the request -> next model, no retry
+    TIMEOUT = "timeout"          # the model was too slow; retrying would cost another full
+                                 # timeout, so move to the next (faster) model instead
 
 
 @dataclass(frozen=True)
@@ -215,10 +217,14 @@ def classify_llm_error(exc: Exception) -> ClassifiedError:
             return ClassifiedError(ErrorKind.DAILY_QUOTA)
         m = _RETRY_DELAY.search(msg)
         return ClassifiedError(ErrorKind.TRANSIENT, float(m.group(1)) if m else None)
+    if code in (408, 504) or "DEADLINE_EXCEEDED" in msg:
+        return ClassifiedError(ErrorKind.TIMEOUT)
     if isinstance(code, int):
-        return ClassifiedError(ErrorKind.TRANSIENT if code in (408, 500, 502, 503, 504) else ErrorKind.MODEL)
-    if isinstance(exc, (TimeoutError, ConnectionError)) or type(exc).__name__ in (
-        "TimeoutException", "ConnectError", "ReadTimeout", "ConnectTimeout", "RemoteProtocolError",
+        return ClassifiedError(ErrorKind.TRANSIENT if code in (500, 502, 503) else ErrorKind.MODEL)
+    if isinstance(exc, TimeoutError) or type(exc).__name__ in ("TimeoutException", "ReadTimeout"):
+        return ClassifiedError(ErrorKind.TIMEOUT)
+    if isinstance(exc, ConnectionError) or type(exc).__name__ in (
+        "ConnectError", "ConnectTimeout", "RemoteProtocolError",
     ):
         return ClassifiedError(ErrorKind.TRANSIENT)
     # Invalid structured output, unexpected SDK errors: try another model.

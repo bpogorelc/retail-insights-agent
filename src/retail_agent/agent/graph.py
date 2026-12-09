@@ -177,11 +177,20 @@ def _rows(df: pd.DataFrame, n: int) -> list[list]:
     return [[_jsonable(v) for v in row] for row in df.head(n).itertuples(index=False, name=None)]
 
 
+def _clip(text: str, limit: int, tail: int = 300) -> str:
+    """Shorten text to about `limit` characters, keeping its start and its end.
+    An answer ends with the suggested follow-up question, so a "yes" on the
+    next turn only makes sense if the end survives."""
+    if len(text) <= limit:
+        return text
+    return text[: limit - tail].rstrip() + "\n[...]\n" + text[-tail:].lstrip()
+
+
 def _format_history(history: list[dict]) -> str:
     recent = history[-HISTORY_TURNS:]
     if not recent:
         return "(none)"
-    return "\n".join(f"{m['role']}: {m['content'][:600]}" for m in recent)
+    return "\n".join(f"{m['role']}: {_clip(m['content'], 900)}" for m in recent)
 
 
 def _table_text(q: QueryRecord, max_rows: int) -> str:
@@ -680,7 +689,7 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             "security_events": events,
             "history": [
                 {"role": "user", "content": question_text},
-                {"role": "assistant", "content": answer_text[:1500]},
+                {"role": "assistant", "content": _clip(answer_text, 1500)},
             ],
         }
 

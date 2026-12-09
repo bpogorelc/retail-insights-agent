@@ -170,7 +170,7 @@ That is more than two orders of magnitude under the $1 ceiling. The ceiling is s
 
 | Layer | Mechanism |
 |---|---|
-| Model provider | Client-side rate limiter (per-minute wait, per-day switch); per-model circuit breakers; retries with backoff that honour the provider's `retryDelay`; fallback chain primary → fallback model |
+| Model provider | Client-side rate limiter (per-minute wait, per-day switch); per-model circuit breakers; retries with backoff that honour the provider's `retryDelay`; a timeout skips straight to the next model; fallback chain primary → fallback model |
 | BigQuery | Retries for transient errors and a circuit breaker |
 | Agent nodes | Every node degrades to a clear message instead of an exception |
 | Service | Fargate tasks across 2 AZs; Aurora Multi-AZ |

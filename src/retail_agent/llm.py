@@ -17,10 +17,15 @@ Routing (ModelRouter), per request:
   2. A model whose circuit breaker is open is skipped (fail fast).
   3. Before each attempt the rate limiter reserves a slot, waiting a few
      seconds for a per-minute slot if needed.
-  4. Transient errors (429 per-minute, 5xx, timeouts) are retried on the same
-     model with exponential backoff and jitter, honouring the provider's
-     retry delay. A 429 for the *daily* quota marks the model as exhausted.
-  5. Anything else (bad request, model not found, invalid structured output)
+  4. Transient errors (429 per-minute, 500/502/503, dropped connections) are
+     retried on the same model with exponential backoff and jitter, honouring
+     the provider's retry delay. A 429 for the *daily* quota marks the model
+     as exhausted.
+  5. A timeout (504 DEADLINE_EXCEEDED, read timeout) is not retried: a second
+     attempt would cost another full timeout, so the request moves on to the
+     next, faster model. This keeps a slow reasoning model from doubling the
+     time a report takes.
+  6. Anything else (bad request, model not found, invalid structured output)
      moves on to the next model straight away.
 """
 
