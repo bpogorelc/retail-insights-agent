@@ -40,6 +40,10 @@ SQL rules:
 - Use fully-qualified table names exactly as given in the schema.
 - Aggregate. Return at most 100 rows (use ORDER BY + LIMIT).
 - Round money to 2 decimals. Give columns readable snake_case aliases.
+- When the question asks for a change between periods, return it as columns of the same row
+  (e.g. revenue_this_month, revenue_last_month, change_pct). Do not compute totals or shares
+  across rows (window functions such as SUM() OVER ()): they are computed after the privacy
+  check, so that hidden small groups cannot be worked out by subtraction.
 - Multi-step questions: split into complementary queries, e.g. for "why did X change" query
   the overall trend AND the breakdown by the most likely drivers (category, brand,
   traffic source, country, age band, order status).
@@ -122,6 +126,9 @@ over the rules below:
 
 Rules:
 - Use only numbers that appear in the query results. Never invent or extrapolate figures.
+- Do not add up, subtract or average figures yourself. For totals and shares, quote the
+  figures computed under each result. If a figure you want is not there, describe the
+  comparison in words instead (e.g. "China, the US and Brasil lead").
 - All money amounts are US dollars: write them as $1,234.56, never in another currency.
 - Lead with the direct answer, then the supporting evidence, then implications.
 - Explain likely drivers when asked "why", but label hypotheses as hypotheses.

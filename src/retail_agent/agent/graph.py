@@ -59,6 +59,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from retail_agent.agent import prompts
+from retail_agent.agent.derived import derived_figures
 from retail_agent.agent.models import AgentState, LLMCall, Plan, QueryRecord, Repair
 from retail_agent.config import Settings, User, load_persona
 from retail_agent.golden import GoldenStore, examples_block, report_guidance
@@ -516,6 +517,7 @@ def build_graph(deps: AgentDeps, checkpointer=None):
                 truncated=res.truncated,
                 bytes_processed=res.bytes_processed,
                 privacy_notes=guarded.notes,
+                derived=derived_figures(df, complete=not res.truncated) if status == "ok" else [],
                 error="",
                 error_kind="",
             )
@@ -599,7 +601,10 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             privacy = "".join(f"\n(privacy: {n})" for n in q.get("privacy_notes", []))
             if q["status"] == "ok":
                 note = " (first rows only)" if q.get("truncated") or q.get("row_count", 0) > ROWS_FOR_MODEL else ""
-                blocks.append(f"{head}{note}\n{_table_text(q, ROWS_FOR_MODEL)}{privacy}")
+                derived = "".join(f"\n- {d}" for d in q.get("derived", []))
+                if derived:
+                    derived = "\nComputed from all rows of this result (quote these, do not recompute):" + derived
+                blocks.append(f"{head}{note}\n{_table_text(q, ROWS_FOR_MODEL)}{derived}{privacy}")
             elif q["status"] == "empty_ok":
                 blocks.append(f"{head}\n(no rows to show){privacy}")
             else:

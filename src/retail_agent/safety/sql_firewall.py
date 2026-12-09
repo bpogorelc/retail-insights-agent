@@ -50,6 +50,9 @@ BLOCKED_FUNCTION_PREFIXES = ("external_query", "ml.", "ai.", "vector_search", "s
 CUSTOMER_COUNT_ALIAS = "customer_count"
 CUSTOMER_ID_NAMES = {"user_id"}
 
+# Window functions that only rank rows and carry no values from other rows.
+_RANKING = (exp.RowNumber, exp.Rank, exp.DenseRank, exp.Ntile, exp.PercentRank, exp.CumeDist)
+
 
 @dataclass
 class FirewallResult:
@@ -220,6 +223,17 @@ class SQLFirewall:
                 raise _policy(
                     f"Results that group, filter or show demographics must include {count_rule} "
                     "so that small groups can be suppressed."
+                )
+            # A total or share across rows (SUM(...) OVER ()) still includes the groups the
+            # result guard suppresses, so subtracting the visible rows would reveal them.
+            # LAG/LEAD/FIRST_VALUE could copy a hidden group's value into a visible row.
+            # Only ranking windows carry no values and stay allowed.
+            if any(not isinstance(w.this, _RANKING) for w in tree.find_all(exp.Window)):
+                raise _policy(
+                    "Totals, shares, averages or values of other rows across demographic groups "
+                    "(window functions such as SUM(...) OVER () or LAG) are not allowed: they would reveal the "
+                    "small groups hidden for privacy. Return one row per group; totals and shares "
+                    "are added after the privacy check."
                 )
 
     # -------------------------------------------------------------- rewrite

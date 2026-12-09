@@ -156,6 +156,7 @@ def results_text(queries: list[dict]) -> str:
         if q.get("status") in ("ok", "empty_ok"):
             lines.append(",".join(q.get("columns", [])))
             lines += [",".join("" if v is None else str(v) for v in r) for r in q.get("rows", [])]
+            lines += q.get("derived", [])
     return "\n".join(lines)
 
 

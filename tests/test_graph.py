@@ -189,6 +189,16 @@ def test_follow_up_offer_at_the_end_of_a_long_answer_reaches_the_next_plan():
     assert offer in planner_prompt and "Washington leads." in planner_prompt
 
 
+def test_answer_model_gets_totals_computed_after_the_privacy_check():
+    by_country = pd.DataFrame({"country": ["China", "Spain", "Andorra"],
+                               "customer_count": [470, 43, 2], "revenue": [1000.0, 300.0, 50.0]})
+    g, llm, wh = make([analysis_plan("SELECT market"), "ok"], {"market": by_country})
+    run(g, "revenue by country")
+    prompt = llm.calls[1]["prompt"]
+    assert "total revenue: 1300" in prompt          # Andorra (2 customers) suppressed first
+    assert "China 76.9%" in prompt and "Andorra" not in prompt
+
+
 def test_report_uses_reasoning_model():
     plan = analysis_plan("SELECT revenue")
     plan.response_format = "report"

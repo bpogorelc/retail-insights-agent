@@ -80,6 +80,7 @@ class QueryRecord(TypedDict, total=False):
     executed_sql: str     # after firewall rewrite (brand scope, PII-free users)
     scoped: bool
     privacy_notes: list[str]
+    derived: list[str]    # totals and shares computed in code after the result guard
     status: QueryStatus
     error: str
     error_kind: str

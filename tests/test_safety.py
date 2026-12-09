@@ -51,6 +51,28 @@ def test_demographic_breakdown_with_customer_count_passes(firewall):
     firewall.check(sql, CEO)
 
 
+def test_total_across_demographic_groups_rejected(firewall):
+    # SUM(...) OVER () includes the small groups the result guard hides; total minus the
+    # visible rows would reveal them.
+    sql = (f"SELECT u.city, COUNT(DISTINCT u.id) AS customer_count, SUM(oi.sale_price) AS revenue, "
+           f"SUM(SUM(oi.sale_price)) OVER () AS total_revenue "
+           f"FROM {OI} oi JOIN {U} u ON u.id = oi.user_id GROUP BY u.city")
+    with pytest.raises(QueryError) as e:
+        firewall.check(sql, CEO)
+    assert e.value.kind == QueryErrorKind.POLICY
+
+
+def test_ranking_across_demographic_groups_allowed(firewall):
+    sql = (f"SELECT u.city, COUNT(DISTINCT u.id) AS customer_count, SUM(oi.sale_price) AS revenue, "
+           f"RANK() OVER (ORDER BY SUM(oi.sale_price) DESC) AS revenue_rank "
+           f"FROM {OI} oi JOIN {U} u ON u.id = oi.user_id GROUP BY u.city")
+    firewall.check(sql, CEO)
+
+
+def test_window_total_without_demographics_allowed(firewall):
+    firewall.check(f"SELECT status, COUNT(*) AS n, SUM(COUNT(*)) OVER () AS total FROM {ORD} GROUP BY status", CEO)
+
+
 # --------------------------------------------------------------- write / scope of SQL
 @pytest.mark.parametrize("sql", [
     f"DELETE FROM {ORD} WHERE TRUE",

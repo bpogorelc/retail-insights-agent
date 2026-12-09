@@ -151,6 +151,9 @@ REPORT_SECTIONS = ["executive summary", "key findings", "recommended actions", "
 _NUM = re.compile(r"(?<![\w.])\$?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{4,}(?:\.\d+)?)(?![\w%])")
 
 
+_LABELLED = re.compile(r"[^:]+:\s*(-?\d+(?:\.\d+)?)")
+
+
 def _fixture_values(results: str) -> list[float]:
     vals = []
     for line in results.splitlines()[1:]:
@@ -158,7 +161,9 @@ def _fixture_values(results: str) -> list[float]:
             try:
                 vals.append(float(cell))
             except ValueError:
-                pass
+                m = _LABELLED.fullmatch(cell.strip())  # computed figures: "total revenue: 2284879.99"
+                if m:
+                    vals.append(float(m.group(1)))
     return vals
 
 
