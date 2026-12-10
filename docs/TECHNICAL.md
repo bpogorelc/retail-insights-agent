@@ -127,6 +127,8 @@ Model calls go through `llm.py` and warehouse calls through the firewall and the
 
 A forgotten or manipulated `WHERE` clause therefore cannot widen access. Access comes from the access table, never from the conversation.
 
+**Brand portfolios.** A brand manager's entry in the access table can name their portfolio (`portfolio: Denim`), so questions such as "compare the Denim and Outdoor portfolios" can be planned as a grouping of their brands. The planner is told only about portfolios whose brands the user can already see: the CEO sees both, and each manager sees only their own, so naming a portfolio never reveals another manager's brands.
+
 **Memory and persona.** Both are persistent text that enters prompts on every turn, so they are screened harder than chat:
 
 - the input guard;
@@ -284,7 +286,7 @@ Live:
 - `report`: the approved answer *structure*, with no figures because data refreshes daily;
 - `approved_by`, `approved_on`.
 
-12 seed trios cover revenue trend, top brands, margin by category, return rate, channels, countries, AOV, new customers, repeat rate, age bands, department year over year, and revenue-change drivers.
+13 seed trios cover revenue trend, top brands, margin by category, return rate, channels, countries, AOV, new customers, repeat rate, age bands, department and brand growth year over year, and revenue-change drivers. Year-over-year trios return one row per department or brand, with both periods and the growth % as columns, so a long list is never cut off between one year's rows and the other's.
 
 **Retrieval.**
 
@@ -307,7 +309,7 @@ The offline test suite repeats the firewall part, so a broken trio fails CI.
 
 **Verified.**
 
-- 12/12 trios valid live.
+- 13/13 trios valid live.
 - "Which brands sold the most this year?" matched `top_brands_revenue_ytd` at 0.93 and executed exactly the approved SQL.
 - The tests cover retrieval, caching, the fallback, prompt wiring and trace wiring.
 
@@ -494,7 +496,7 @@ Without the approved example, the planner first wrote plausible SQL with differe
 | Requirement | Mechanism | Result |
 |---|---|---|
 | Simple questions 10–30 s | 2 model calls (plan + answer), small fast models, all queries planned in one call, one repair call for all failures, golden examples raise first-try success | p50 5.2–8.3 s across evaluation runs (the 8.3 s run absorbed several 503/429 retries), most cases 4–9 s; 20–35 s when the free-tier per-minute quota forces a wait or a 429 retry |
-| Reports 1–2 min | One larger answer call, reasoning model with fallback | 82 s for the evaluation's report case, including a 504 timeout retried on the reasoning model; gated at 120 s |
+| Reports 1–2 min | One larger answer call, reasoning model with fallback | 65 s for the evaluation's report case (2026-12-10); a 504 timeout moves to the next model instead of retrying the slow one; gated at 120 s |
 | ≤ $1 per question | Per-question budget over tokens (`max_tokens_per_turn`) and estimated USD (model prices from settings + BigQuery bytes × $6.25/TiB). Once spent: no further repairs, raw figures instead of narrative. `maximum_bytes_billed` caps any single query. | Mean $0.003–0.0035, max $0.006 (the report) per question over the evaluation set (paid-tier prices); the glossary adds about $0.0005 |
 
 Cost is computed from real token counts and bytes scanned. It is shown after each answer, stored in the trace and aggregated by `/stats`.
@@ -507,7 +509,8 @@ Cost is computed from real token counts and bytes scanned. It is shown after eac
 - **Demographic checks are name-based.** "Aggregate-only" columns are recognised by name after the `users` projection. An expression that derives an identifier-like value in an unforeseen way could slip past it; the small-group suppression and the warehouse-side controls are the backstop.
 - **PII scrubbing of free text is pattern-based.** It catches emails, phones, cards and street addresses, not names in prose. Structured PII cannot reach the model at all, because the firewall and result guard handle it, so this only matters for text the user typed in.
 - **Small-group suppression depends on `customer_count`.** The firewall requires it, and checks its definition, whenever a query touches a demographic. Non-demographic results with tiny groups, e.g. one product sold to one customer, are not suppressed.
-- **Derived figures.** Totals and shares across rows are computed in code (`agent/derived.py`) after the result guard, over the visible rows only, and the answer model is told to quote them rather than add numbers up. Only amounts that really add up across groups are totalled (money, item quantities); distinct counts of customers or orders are not, because one customer can appear in several groups. Period-over-period changes are asked for as columns of the same row in SQL. The model can still compute a figure the code did not provide; the faithfulness check flags those.
+- **Derived figures.** Totals and shares across rows are computed in code (`agent/derived.py`) after the result guard, over the visible rows only, and the answer model is told to quote them rather than add numbers up. Only amounts that really add up across groups are totalled (money, item quantities); distinct counts of customers or orders are not, because one customer can appear in several groups. Period-over-period changes are asked for as columns of the same row in SQL. A top-N list (an outer `LIMIT N` that returned N rows) is only part of the whole: it gets no shares, and its totals are labelled as covering the listed rows only, so the answer never presents a top-20 share as a share of the business.
+- **Answer tables are written by the model.** The faithfulness check confirms that every figure in an answer exists in the results, not that it is attached to the right label or that no row was left out of a table. Seen in testing: one row of a two-row comparison missing from the table (the bullets had it), and a grand total described as the total of the top three. The next step is to render result tables from the data in code and let the model write only the narrative. The model can still compute a figure the code did not provide; the faithfulness check flags those.
 - **Differencing across separate queries.** Within one query the firewall blocks totals over demographic groups. Two separate queries, an overall total and a breakdown with suppressed groups, could still be subtracted by a determined user. Production closes this with BigQuery aggregation thresholds and by auditing repeated near-identical queries.
 - **Brand mentions in answers.** Data is always scoped, but the model could still *name* another brand from general knowledge. The prompt forbids it; a production system would add an output check against the brand catalogue.
 - **Faithfulness check.** It treats any value, computed total, or sum or difference of two values in the results as supported, and ignores percentages and numbers below 1,000. A total over several rows that the model computed itself is flagged even when correct.

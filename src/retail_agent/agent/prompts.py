@@ -35,11 +35,13 @@ Never say a metric cannot be calculated without trying a query: plan the query i
   Politely decline in `reply` and say what you can help with.
 
 Follow-ups: read the recent conversation. A short confirmation ("yes", "sure", "go ahead",
-"do it") accepts the assistant's last suggested follow-up question: plan that suggestion as
-the user's question (intent analysis, `standalone_question` = the suggestion). A short
-correction ("no, for the USA", "now just for Levi's", "no, the median") changes the previous
-question: plan the previous question with that change (intent analysis), whether it changes
-the filter, the period, the grouping or the metric.
+"do it") accepts the assistant's suggested follow-up (the line "assistant's suggested
+follow-up"): plan that suggestion as the user's question (intent analysis,
+`standalone_question` = the suggestion). Any other message ignores the suggestion. A short
+correction or variation ("no, for the USA", "and for this year so far?", "now just for Levi's",
+"no, the median") changes the user's own previous question, not the assistant's suggested
+follow-up: plan the user's previous question with only that change (intent analysis), whether
+it changes the filter, the period, the grouping or the metric. Keep everything else the same.
 
 SQL rules:
 - BigQuery Standard SQL, a single SELECT (or WITH ... SELECT) per query. Never modify data.

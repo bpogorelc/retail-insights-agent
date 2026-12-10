@@ -187,11 +187,40 @@ def _clip(text: str, limit: int, tail: int = 300) -> str:
     return text[: limit - tail].rstrip() + "\n[...]\n" + text[-tail:].lstrip()
 
 
+def _split_follow_up(text: str) -> tuple[str, str]:
+    """Separate an answer's closing suggested question from the answer body.
+    Returns (body, suggestion); suggestion is "" when the answer ends otherwise."""
+    lines = text.rstrip().splitlines()
+    while lines and not lines[-1].strip(" -*_#"):
+        lines.pop()
+    if not lines:
+        return text, ""
+    last = lines[-1].strip().strip("*_\"'").strip()
+    if not last.endswith("?"):
+        return text, ""
+    head = last.split("?")[0]
+    if ":" in head[:45]:  # "Suggested follow-up question: ...?"
+        last = last.split(":", 1)[1].strip(" *_\"'")
+    return "\n".join(lines[:-1]).rstrip(), last
+
+
 def _format_history(history: list[dict]) -> str:
+    """Recent messages for the planner. The last answer's suggested follow-up is
+    shown on its own labelled line, so a "yes" can accept it while a correction
+    ("and for this year?") is applied to the user's own question instead."""
     recent = history[-HISTORY_TURNS:]
     if not recent:
         return "(none)"
-    return "\n".join(f"{m['role']}: {_clip(m['content'], 900)}" for m in recent)
+    suggestion = ""
+    lines = []
+    for m in recent:
+        content = m["content"]
+        if m["role"] == "assistant":
+            content, suggestion = _split_follow_up(content)
+        lines.append(f"{m['role']}: {_clip(content, 900)}")
+    if suggestion and recent[-1]["role"] == "assistant":
+        lines.append(f"assistant's suggested follow-up (accepted only by a short yes): {suggestion}")
+    return "\n".join(lines)
 
 
 def _table_text(q: QueryRecord, max_rows: int) -> str:

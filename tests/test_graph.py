@@ -276,3 +276,19 @@ def test_planner_knows_the_brand_portfolios_the_user_may_see():
     run(g, "how is my portfolio doing", user="denim_mgr")
     prompt = llm.calls[0]["prompt"]
     assert "Denim (managed by" in prompt and "Columbia" not in prompt
+
+
+def test_suggested_follow_up_is_shown_apart_from_the_answer():
+    from retail_agent.agent.graph import _format_history, _split_follow_up
+    assert _split_follow_up("Margins held.\n\nWould you like the Suits margin by month?") == (
+        "Margins held.", "Would you like the Suits margin by month?")
+    assert _split_follow_up("Body\n---\n**Suggested follow-up question:** \"Compare Levi's and Calvin Klein?\"")[1] == (
+        "Compare Levi's and Calvin Klein?")
+    assert _split_follow_up("No question here.") == ("No question here.", "")
+    text = _format_history([
+        {"role": "user", "content": "gross margin by category over the last 12 months"},
+        {"role": "assistant", "content": "Suits lead.\n\nWould you like to see the three weakest categories?"},
+    ])
+    assert text.splitlines()[-1] == ("assistant's suggested follow-up (accepted only by a short yes): "
+                                     "Would you like to see the three weakest categories?")
+    assert "assistant: Suits lead." in text and "weakest" not in text.split("assistant: ")[1].split("\n")[0]
