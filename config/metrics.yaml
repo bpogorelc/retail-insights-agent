@@ -117,6 +117,17 @@ metrics:
     filter: oi.status NOT IN ('Cancelled', 'Returned')
     golden: [repeat_customer_rate]
 
+  - name: churn_rate
+    aliases: [churn, lost customers, customers we are losing, attrition, lapsed customers]
+    definition: >-
+      A customer is active while they have a counted purchase in the last 12
+      months, and churns in the month their last purchase passes 12 months
+      with no new purchase. Churn rate for a month = customers who churned in
+      it / customers active at its start. Never month-over-month non-buyers:
+      most customers buy less than monthly, so that is ~90% every month.
+    sql: SAFE_DIVIDE(COUNTIF(churned), COUNT(*)) * 100
+    golden: [monthly_churn_rate]
+
   - name: new_customers
     aliases: [sign-ups, registrations, acquired customers]
     definition: >-

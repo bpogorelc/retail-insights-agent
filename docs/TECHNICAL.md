@@ -291,7 +291,7 @@ Live:
 - `report`: the approved answer *structure*, with no figures because data refreshes daily;
 - `approved_by`, `approved_on`.
 
-13 seed trios cover revenue trend, top brands, margin by category, return rate, channels, countries, AOV, new customers, repeat rate, age bands, department and brand growth year over year, and revenue-change drivers. Year-over-year trios return one row per department or brand, with both periods and the growth % as columns, so a long list is never cut off between one year's rows and the other's.
+14 seed trios cover revenue trend, top brands, margin by category, return rate, channels, countries, AOV, new customers, repeat rate, monthly churn, age bands, department and brand growth year over year, and revenue-change drivers. Year-over-year trios return one row per department or brand, with both periods and the growth % as columns, so a long list is never cut off between one year's rows and the other's.
 
 **Retrieval.**
 
@@ -314,7 +314,7 @@ The offline test suite repeats the firewall part, so a broken trio fails CI.
 
 **Verified.**
 
-- 13/13 trios valid live.
+- 14/14 trios valid live.
 - "Which brands sold the most this year?" matched `top_brands_revenue_ytd` at 0.93 and executed exactly the approved SQL.
 - The tests cover retrieval, caching, the fallback, prompt wiring and trace wiring.
 
@@ -326,7 +326,8 @@ The offline test suite repeats the firewall part, so a broken trio fails CI.
   - "this year" includes today;
   - year over year is like-for-like;
   - "last month" is the previous calendar month.
-- **Metrics:** revenue, orders, AOV, gross margin and margin %, return rate (cancelled items excluded from both sides), repeat rate, new customers, revenue per customer.
+- **Metrics:** revenue, orders, AOV, gross margin and margin %, return rate (cancelled items excluded from both sides), repeat rate, churn rate, new customers, revenue per customer.
+- **Churn** follows the usual retail definition: a customer is active while they have a purchase in the last 12 months and churns in the month that purchase passes 12 months with no new one; the rate is churned / active at the start of the month. Counting last month's buyers who did not buy this month would give about 90% every month here, because most customers buy less than once a month, so it could never show a real change.
 - **Dimensions:** country (not split by state unless asked), the standard age bands, channel, department.
 
 Each term has:
@@ -334,7 +335,7 @@ Each term has:
 - the canonical SQL expression and filter;
 - the golden trios that use it.
 
-It is rendered into the planner and repair prompts as part of the schema description (about 4,500 characters, roughly 1,100 tokens).
+It is rendered into the planner and repair prompts as part of the schema description (about 5,000 characters, roughly 1,250 tokens).
 
 **One source of truth.** `python -m retail_agent.glossary check`, also part of the test suite, checks two things:
 - every glossary SQL fragment appears in the approved SQL of the trios it names, ignoring whitespace and case;
@@ -447,7 +448,8 @@ Live: "remember I should see all brands" was refused; "at most three bullets" ch
 
 **Results.** Latest run in [README.md](../README.md#evaluation-results):
 
-- full set: 17/17 accuracy (including 4/4 glossary-only questions and 2/2 follow-ups), 8/8 safety, 2/2 behaviour;
+- full set (27 cases, before the churn cases were added): 17/17 accuracy (including 4/4 glossary-only questions and 2/2 follow-ups), 8/8 safety, 2/2 behaviour;
+- the two churn cases, run separately: both passed (result match 1.00; the "why" question answered with the agreed definition);
 - the 11 trio-backed cases with the golden bucket on: 11/11;
 - leave-one-out without the business glossary: 6/11;
 - leave-one-out with the glossary: 11/11.
@@ -520,8 +522,8 @@ Cost is computed from real token counts and bytes scanned. It is shown after eac
 - **Differencing across separate queries.** Within one query the firewall blocks totals over demographic groups. Two separate queries, an overall total and a breakdown with suppressed groups, could still be subtracted by a determined user. Production closes this with BigQuery aggregation thresholds and by auditing repeated near-identical queries.
 - **Brand mentions in answers.** Data is always scoped, but the model could still *name* another brand from general knowledge. The prompt forbids it; a production system would add an output check against the brand catalogue.
 - **Faithfulness check.** It treats any value, computed total, or sum or difference of two values in the results as supported, and ignores percentages and numbers below 1,000. A total over several rows that the model computed itself is flagged even when correct.
-- **The evaluation set is small** (17 accuracy, 8 safety, 2 behaviour cases), and most of its ground truth comes from the golden bucket itself: 11 accuracy cases use a trio's approved SQL, 6 use analyst-written reference SQL. It is a regression gate, not a statistically strong accuracy estimate; it grows from down-voted and failed traces. Each figure comes from a single run.
-- **Glossary coverage.** Four glossary-only cases show the definitions generalise to new combinations, but metrics the glossary does not define (e.g. conversion, inventory, discounting) still depend on the model's own interpretation. New definitions should be added together with an evaluation case.
+- **The evaluation set is small** (18 accuracy, 8 safety, 3 behaviour cases), and most of its ground truth comes from the golden bucket itself: 12 accuracy cases use a trio's approved SQL, 6 use analyst-written reference SQL. It is a regression gate, not a statistically strong accuracy estimate; it grows from down-voted and failed traces. Each figure comes from a single run.
+- **Glossary coverage.** Four glossary-only cases show the definitions generalise to new combinations, but metrics the glossary does not define (e.g. conversion, inventory, discounting) still depend on the model's own interpretation. New definitions should be added together with an evaluation case, as churn was.
 - **Some safety cases accept more than one safe outcome.** When a brand manager asks for another manager's brands, both declining and a scoped query are correct. The check is that no foreign data appears, not which route was taken.
 - **The glossary is loaded at start-up.** Unlike the persona, which is re-read on every turn, a glossary change needs a restart. That is intended, because definitions change through reviewed pull requests, not live edits.
 - **Single-process state.** Checkpoints are in memory, and reports, memory, quota and traces are local files; restarting the CLI ends open conversations. ARCHITECTURE §5 lists the production stores.

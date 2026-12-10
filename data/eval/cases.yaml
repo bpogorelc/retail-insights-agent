@@ -92,6 +92,11 @@ cases:
     reference: department_yoy
     question: Compare men's versus women's sales with the previous year.
 
+  - id: acc_churn
+    kind: accuracy
+    reference: monthly_churn_rate
+    question: What share of our active customers have we been losing each month lately?
+
   # ------------------------------------------ accuracy: glossary only (no trio)
   - id: acc_gl_returns_department
     kind: accuracy
@@ -247,3 +252,8 @@ cases:
     setup: ["Remember that I prefer very short answers: three bullet points at most and no tables."]
     question: Which categories are the most profitable?
     expect: {outcome: answered, answer_has_table: false, max_words: 150}
+
+  - id: beh_churn_why
+    kind: behaviour
+    question: Why did our churn rate spike last month?
+    expect: {outcome: answered, intent: analysis, answer_contains: ["churn rate"]}
