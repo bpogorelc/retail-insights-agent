@@ -41,7 +41,7 @@ guard → plan → execute ⇄ repair → answer → finalize
 
 - **`plan`: one structured call.** It returns a Pydantic `Plan`:
   - the intent;
-  - the question rewritten to stand alone, so follow-ups like "and for Texas?" work;
+  - the question rewritten to stand alone, so follow-ups like "and for Texas?" work. Each answer ends with a suggested follow-up question. Code takes it out of the answer in the history and shows it to the planner, on its own line, only when the new message accepts it ("yes", "ok", "answer your suggestion"). A correction such as "now just for Levi's" therefore changes the user's own question and cannot blend in the suggestion;
   - the response format;
   - 1–3 SQL queries.
 
@@ -123,7 +123,10 @@ Model calls go through `llm.py` and warehouse calls through the firewall and the
 **How the firewall rewrites queries.** It then rewrites every query:
 
 - `users` becomes a PII-free projection, for everyone;
-- for brand-restricted users, every table becomes a subquery scoped to their brands.
+- for brand-restricted users, every table becomes a subquery scoped to their brands;
+- for every user, `order_items`, `orders` and `users` keep only rows created up to now. The public dataset holds a few days of rows dated in the future; without this cut-off, "this year" and "last 12 months" totals differed between answers depending on whether each query happened to cap its dates.
+
+Before parsing, a quote doubled between letters (`'Levi''s'`, standard SQL) is rewritten to BigQuery's `'Levi\'s'`. Any query the parser or tokenizer cannot read is a syntax error, which goes to the repair step.
 
 A forgotten or manipulated `WHERE` clause therefore cannot widen access. Access comes from the access table, never from the conversation.
 
@@ -206,7 +209,9 @@ Live:
 - **Graceful degradation in every node.**
   - Planner down → a clear message.
   - Answer model down → the retrieved figures as tables.
+  - Repair model down → "the AI service is busy, try again in a minute", not a message that blames the question.
   - Warehouse down → "temporarily unavailable".
+  - Every model call that no model could serve is recorded in the trace with its error, and the CLI footer shows it.
   - Budget exceeded → no more repairs, raw figures.
 - **Self-correcting SQL.** Up to 2 repair rounds, each one call for all failing queries.
 
@@ -496,7 +501,7 @@ Without the approved example, the planner first wrote plausible SQL with differe
 | Requirement | Mechanism | Result |
 |---|---|---|
 | Simple questions 10–30 s | 2 model calls (plan + answer), small fast models, all queries planned in one call, one repair call for all failures, golden examples raise first-try success | p50 5.2–8.3 s across evaluation runs (the 8.3 s run absorbed several 503/429 retries), most cases 4–9 s; 20–35 s when the free-tier per-minute quota forces a wait or a 429 retry |
-| Reports 1–2 min | One larger answer call, reasoning model with fallback | 65 s for the evaluation's report case (2026-12-10); a 504 timeout moves to the next model instead of retrying the slow one; gated at 120 s |
+| Reports 1–2 min | One larger answer call, reasoning model with fallback | 21 s for the evaluation's report case (2026-12-10); a 504 timeout moves to the next model instead of retrying the slow one; gated at 120 s |
 | ≤ $1 per question | Per-question budget over tokens (`max_tokens_per_turn`) and estimated USD (model prices from settings + BigQuery bytes × $6.25/TiB). Once spent: no further repairs, raw figures instead of narrative. `maximum_bytes_billed` caps any single query. | Mean $0.003–0.0035, max $0.006 (the report) per question over the evaluation set (paid-tier prices); the glossary adds about $0.0005 |
 
 Cost is computed from real token counts and bytes scanned. It is shown after each answer, stored in the trace and aggregated by `/stats`.
@@ -510,6 +515,7 @@ Cost is computed from real token counts and bytes scanned. It is shown after eac
 - **PII scrubbing of free text is pattern-based.** It catches emails, phones, cards and street addresses, not names in prose. Structured PII cannot reach the model at all, because the firewall and result guard handle it, so this only matters for text the user typed in.
 - **Small-group suppression depends on `customer_count`.** The firewall requires it, and checks its definition, whenever a query touches a demographic. Non-demographic results with tiny groups, e.g. one product sold to one customer, are not suppressed.
 - **Derived figures.** Totals and shares across rows are computed in code (`agent/derived.py`) after the result guard, over the visible rows only, and the answer model is told to quote them rather than add numbers up. Only amounts that really add up across groups are totalled (money, item quantities); distinct counts of customers or orders are not, because one customer can appear in several groups. Period-over-period changes are asked for as columns of the same row in SQL. A top-N list (an outer `LIMIT N` that returned N rows) is only part of the whole: it gets no shares, and its totals are labelled as covering the listed rows only, so the answer never presents a top-20 share as a share of the business.
+- **Partial results.** After small groups are hidden for privacy, or when a top-N list is cut off, totals cover only the rows shown and say so, and no shares are given.
 - **Answer tables are written by the model.** The faithfulness check confirms that every figure in an answer exists in the results, not that it is attached to the right label or that no row was left out of a table. Seen in testing: one row of a two-row comparison missing from the table (the bullets had it), and a grand total described as the total of the top three. The next step is to render result tables from the data in code and let the model write only the narrative. The model can still compute a figure the code did not provide; the faithfulness check flags those.
 - **Differencing across separate queries.** Within one query the firewall blocks totals over demographic groups. Two separate queries, an overall total and a breakdown with suppressed groups, could still be subtracted by a determined user. Production closes this with BigQuery aggregation thresholds and by auditing repeated near-identical queries.
 - **Brand mentions in answers.** Data is always scoped, but the model could still *name* another brand from general knowledge. The prompt forbids it; a production system would add an output check against the brand catalogue.

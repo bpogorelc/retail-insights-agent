@@ -9,9 +9,11 @@ quantities. Distinct counts (customers, orders) are left out, because one
 customer or order can appear in several groups (e.g. buys in two categories),
 so their sum would overstate the total.
 
-A top-N list (ORDER BY ... LIMIT N that came back with N rows) is only part of
-the whole: no shares are given for it, and its totals are labelled as covering
-the listed rows only, so the answer never calls them shares of the business.
+Two kinds of result are only part of the whole: a top-N list (ORDER BY ...
+LIMIT N that came back with N rows), and a result whose small groups were
+hidden for privacy. Neither gets shares, and their totals are labelled as
+covering the rows shown only, so the answer never calls them overall totals or
+shares of the business.
 """
 
 from __future__ import annotations
@@ -70,20 +72,27 @@ def is_top_n(sql: str, rows_returned: int) -> bool:
     return limit is not None and rows_returned >= limit
 
 
-def derived_figures(df: pd.DataFrame, *, complete: bool = True, top_n: bool = False) -> list[str]:
+def derived_figures(df: pd.DataFrame, *, complete: bool = True, top_n: bool = False,
+                    hidden_groups: int = 0) -> list[str]:
     """Lines such as 'total revenue: 2284879.99' and 'share of total revenue
     by country: China 47.3%, ...'. Empty when nothing adds up, or when the
     rows are not the complete result (`complete=False`). For a top-N list
-    (`top_n=True`) only totals of the listed rows, labelled as such."""
+    (`top_n`) or after small groups were hidden (`hidden_groups`), only totals
+    of the rows shown, labelled as such."""
     if not complete or len(df) < 2:
         return []
     cols = additive_columns(df)
     if not cols:
         return []
-    if top_n:
-        return [f"total {c} of the {len(df)} rows listed only (a top-{len(df)} list, not the overall "
-                f"total; do not present any value as a share of the overall total): {_fmt(float(df[c].sum()))}"
-                for c in cols]
+    if top_n or hidden_groups:
+        why = []
+        if top_n:
+            why.append(f"a top-{len(df)} list")
+        if hidden_groups:
+            why.append(f"{hidden_groups} small group(s) hidden for privacy")
+        label = (f"of all {len(df)} rows of this result ({' and '.join(why)}, so not the overall total; "
+                 "do not present any value as a share of the overall total)")
+        return [f"total {c} {label}: {_fmt(float(df[c].sum()))}" for c in cols]
     lines = [f"total {c}: {_fmt(float(df[c].sum()))}" for c in cols]
 
     # Shares only make sense for one dimension that splits a whole into parts (country,

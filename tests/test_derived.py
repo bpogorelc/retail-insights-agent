@@ -76,9 +76,16 @@ def test_top_n_list_gets_labelled_totals_and_no_shares():
     df = pd.DataFrame({"brand": ["Nike", "ASICS", "Marmot"], "revenue": [12859.26, 5608.01, 6155.0]})
     lines = derived_figures(df, top_n=True)
     assert len(lines) == 1
-    assert lines[0].startswith("total revenue of the 3 rows listed only")
+    assert lines[0].startswith("total revenue of all 3 rows of this result (a top-3 list")
     assert "not the overall total" in lines[0] and lines[0].endswith(": 24622.27")
     assert not any("share" in line and line.startswith("share") for line in lines)
     # the faithfulness check still accepts the quoted total
     assert unsupported_figures("Together they made $24,622.27.", results_text(
         [{"status": "ok", "columns": ["brand", "revenue"], "rows": df.values.tolist(), "derived": lines}])) == []
+
+
+def test_totals_after_hidden_groups_are_labelled_and_get_no_shares():
+    df = pd.DataFrame({"country": ["Spain", "Japan"], "customer_count": [15, 5], "revenue": [1412.68, 287.40]})
+    lines = derived_figures(df, hidden_groups=17)
+    assert lines == ["total revenue of all 2 rows of this result (17 small group(s) hidden for privacy, so not "
+                     "the overall total; do not present any value as a share of the overall total): 1700.08"]

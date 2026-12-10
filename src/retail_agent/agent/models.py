@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import operator
-from typing import Annotated, Literal, TypedDict
+from typing import Annotated, Literal, NotRequired, TypedDict
 
 from pydantic import BaseModel, Field
 
@@ -104,6 +104,7 @@ class LLMCall(TypedDict):
     retries: int         # transient errors retried
     fallbacks: int       # models skipped/failed before this one answered
     rate_wait_s: float   # time waited for a rate-limit slot
+    error: NotRequired[str]  # set when no model could answer this call (outage, quota)
 
 
 def _timings(old: list[dict] | None, new: list[dict] | None) -> list[dict]:

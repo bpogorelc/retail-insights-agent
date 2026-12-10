@@ -195,8 +195,10 @@ def test_answer_model_gets_totals_computed_after_the_privacy_check():
     g, llm, wh = make([analysis_plan("SELECT market"), "ok"], {"market": by_country})
     run(g, "revenue by country")
     prompt = llm.calls[1]["prompt"]
-    assert "total revenue: 1300" in prompt          # Andorra (2 customers) suppressed first
-    assert "China 76.9%" in prompt and "Andorra" not in prompt
+    # Andorra (2 customers) is suppressed first; the total covers the visible rows and says so,
+    # and no shares are given, because they would not be shares of the whole business.
+    assert "total revenue of all 2 rows of this result (1 small group(s) hidden for privacy" in prompt
+    assert ": 1300" in prompt and "Andorra" not in prompt and "share of total" not in prompt
 
 
 def test_report_uses_reasoning_model():
@@ -292,3 +294,33 @@ def test_suggested_follow_up_is_shown_apart_from_the_answer():
     assert text.splitlines()[-1] == ("assistant's suggested follow-up (accepted only by a short yes): "
                                      "Would you like to see the three weakest categories?")
     assert "assistant: Suits lead." in text and "weakest" not in text.split("assistant: ")[1].split("\n")[0]
+
+
+def test_outage_during_repair_is_named_and_traced():
+    from retail_agent.llm import LLMError
+    bad = f"SELECT p.brand FROM {D}.products` p WHERE p.brand IN ('Levi's')"   # unparseable
+    g, llm, _ = make([analysis_plan(bad), LLMError("All models failed: 503 UNAVAILABLE")], {})
+    out = run(g, "revenue by category")
+    assert "AI service is busy" in out["answer"] and "could not build" not in out["answer"]
+    failed = [c for c in out["llm_calls"] if c.get("error")]
+    assert failed and failed[0]["node"] == "repair" and "503" in failed[0]["error"]
+
+
+def test_planner_and_answer_rules_for_missing_data_and_value_lists():
+    from retail_agent.agent import prompts
+    assert "COUNT(DISTINCT ...)" in prompts.PLANNER_SYSTEM
+    assert "Closest available measure:" in prompts.PLANNER_SYSTEM
+    assert "Closest available measure:" in prompts.ANSWER_SYSTEM
+    assert "Never suggest inventory" in prompts.ANSWER_SYSTEM
+
+
+def test_suggestion_reaches_the_planner_only_when_the_message_accepts_it():
+    from retail_agent.agent.graph import _accepts_suggestion, _format_history
+    for msg in ("yes", "ok", "Fine", "sure, go ahead", "answer your suggested follow-up question"):
+        assert _accepts_suggestion(msg), msg
+    for msg in ("Now just for Levi's.", "no, the median", "And for this year so far?", "no, in Spain"):
+        assert not _accepts_suggestion(msg), msg
+    history = [{"role": "user", "content": "revenue by month"},
+               {"role": "assistant", "content": "Up 5%.\n\nWould you like revenue by category?"}]
+    assert "by category" in _format_history(history, "yes")
+    assert "by category" not in _format_history(history, "Now just for Levi's.")

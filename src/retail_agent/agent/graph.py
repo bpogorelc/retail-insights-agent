@@ -47,6 +47,7 @@ from __future__ import annotations
 import inspect
 import logging
 import math
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -127,6 +128,20 @@ def _record_call(state: AgentState, node: str, resp: LLMResponse, settings: Sett
     return [*state.get("llm_calls", []), call]
 
 
+def _failed_call(state: AgentState, node: str, exc: Exception) -> list[LLMCall]:
+    """Record a model call that no model could serve, so /trace shows the outage."""
+    call: LLMCall = {
+        "node": node, "model": "(unavailable)", "input_tokens": 0, "output_tokens": 0,
+        "latency_s": 0.0, "cost_usd": 0.0, "retries": 0, "fallbacks": 0, "rate_wait_s": 0.0,
+        "error": str(exc)[:200],
+    }
+    return [*state.get("llm_calls", []), call]
+
+
+def _model_unavailable(state: AgentState, node: str) -> bool:
+    return any(c.get("error") and c["node"] == node for c in state.get("llm_calls", []))
+
+
 def usage(state: AgentState, settings: Settings) -> dict:
     """Tokens and estimated cost of the turn so far (model calls + warehouse scans)."""
     calls = state.get("llm_calls", [])
@@ -204,10 +219,24 @@ def _split_follow_up(text: str) -> tuple[str, str]:
     return "\n".join(lines[:-1]).rstrip(), last
 
 
-def _format_history(history: list[dict]) -> str:
+_ACCEPTS = re.compile(
+    r"^\W*(yes|yeah|yep|sure|ok|okay|fine|go ahead|do it|please|let'?s|why not|sounds good|"
+    r"absolutely|of course|great|perfect)\b|suggest|follow[- ]?up",
+    re.IGNORECASE,
+)
+
+
+def _accepts_suggestion(message: str) -> bool:
+    """True when the message takes up the assistant's suggested follow-up."""
+    return bool(_ACCEPTS.search(message))
+
+
+def _format_history(history: list[dict], message: str = "yes") -> str:
     """Recent messages for the planner. The last answer's suggested follow-up is
-    shown on its own labelled line, so a "yes" can accept it while a correction
-    ("and for this year?") is applied to the user's own question instead."""
+    taken out of the answer and shown on its own labelled line, and only when the
+    current message accepts it ("yes", "ok", "answer your suggestion"). A
+    correction ("now just for Levi's") is then applied to the user's own
+    question, with no suggestion in sight to blend in."""
     recent = history[-HISTORY_TURNS:]
     if not recent:
         return "(none)"
@@ -218,7 +247,7 @@ def _format_history(history: list[dict]) -> str:
         if m["role"] == "assistant":
             content, suggestion = _split_follow_up(content)
         lines.append(f"{m['role']}: {_clip(content, 900)}")
-    if suggestion and recent[-1]["role"] == "assistant":
+    if suggestion and recent[-1]["role"] == "assistant" and _accepts_suggestion(message):
         lines.append(f"assistant's suggested follow-up (accepted only by a short yes): {suggestion}")
     return "\n".join(lines)
 
@@ -358,7 +387,7 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             portfolios=_portfolios_text(user, deps.users),
             preferences=preferences_text(user.user_id),
             examples=examples_block(matches),
-            history=_format_history(state.get("history", [])),
+            history=_format_history(state.get("history", []), state["question"]),
             question=state["question"],
         )
         try:
@@ -372,6 +401,7 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             return {
                 "plan": {"intent": "error"},
                 "golden": golden,
+                "llm_calls": _failed_call(state, "plan", exc),
                 "answer": "The AI service is temporarily unavailable. Please try again in a minute.",
             }
 
@@ -555,7 +585,8 @@ def build_graph(deps: AgentDeps, checkpointer=None):
                 bytes_processed=res.bytes_processed,
                 privacy_notes=guarded.notes,
                 derived=derived_figures(df, complete=not res.truncated,
-                                        top_n=is_top_n(checked.sql, len(res.df)))
+                                        top_n=is_top_n(checked.sql, len(res.df)),
+                                        hidden_groups=guarded.suppressed)
                 if status == "ok" else [],
                 error="",
                 error_kind="",
@@ -594,7 +625,7 @@ def build_graph(deps: AgentDeps, checkpointer=None):
         except LLMError as exc:
             log.error("repair.failed %s", exc)
             # Stop repairing; answer with whatever succeeded.
-            return {"repair_rounds": max_repair_rounds}
+            return {"repair_rounds": max_repair_rounds, "llm_calls": _failed_call(state, "repair", exc)}
 
         fixable_idx = {i for i, _ in failing}
         for fix in resp.parsed.fixes:  # type: ignore[union-attr]
@@ -625,6 +656,9 @@ def build_graph(deps: AgentDeps, checkpointer=None):
                 reason = "the data warehouse is temporarily unavailable"
             elif QueryErrorKind.AUTH.value in kinds:
                 reason = "the data warehouse connection is not authorised (operator action needed)"
+            elif _model_unavailable(state, "repair"):
+                return {"answer": "The AI service is busy right now, so I could not correct the query "
+                        "for that question. Please try again in a minute."}
             elif all(q["status"] in ("empty", "empty_ok") for q in queries):
                 reason = "no data matched the question"
             else:
@@ -685,7 +719,8 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             # Degrade: show the numbers without narrative rather than nothing.
             return {
                 "answer": "The AI summary is temporarily unavailable; here are the figures I retrieved:\n\n"
-                + _raw_tables(good)
+                + _raw_tables(good),
+                "llm_calls": _failed_call(state, "answer", exc),
             }
         out: dict = {"answer": resp.text, "llm_calls": _record_call(state, "answer", resp, settings)}
         if is_report and deps.reports is not None:

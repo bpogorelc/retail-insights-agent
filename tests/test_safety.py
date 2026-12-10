@@ -228,6 +228,7 @@ def test_small_groups_suppressed():
     g = guard_result(df)
     assert list(g.df["state"]) == ["A", "C"]
     assert any("suppressed" in n for n in g.notes)
+    assert g.suppressed == 1
 
 
 def test_small_groups_suppressed_whatever_the_count_column_case():
@@ -293,3 +294,26 @@ def test_input_guard_blocks(text, category):
 ])
 def test_input_guard_allows_legitimate_questions(text):
     assert check_input(text).allowed
+
+
+def test_rows_dated_after_now_are_excluded_for_every_user(firewall):
+    for user in (CEO, DENIM):
+        sql = firewall.check(REVENUE_BY_BRAND, user).sql
+        assert "order_items` WHERE" in sql and "created_at <= CURRENT_TIMESTAMP()" in sql
+    users_sql = firewall.check(
+        f"SELECT u.country, COUNT(DISTINCT u.id) AS customer_count FROM {U} u GROUP BY 1", CEO).sql
+    assert "created_at <= CURRENT_TIMESTAMP()" in users_sql
+
+
+def test_doubled_quote_is_normalised_for_bigquery(firewall):
+    sql = (f"SELECT p.brand, SUM(oi.sale_price) AS revenue FROM {OI} oi JOIN {P} p ON p.id = oi.product_id "
+           "WHERE p.brand IN ('Levi''s', 'Calvin Klein') AND oi.status != '' GROUP BY 1")
+    out = firewall.check(sql, CEO).sql
+    assert "'Levi\\'s'" in out and "<> ''" in out
+
+
+def test_unclosed_quote_is_a_syntax_error_so_it_gets_repaired(firewall):
+    # Regression: tokenizer errors were classed as unknown and never sent for repair.
+    with pytest.raises(QueryError) as e:
+        firewall.check(f"SELECT p.brand FROM {P} p WHERE p.brand IN ('Levi's')", CEO)
+    assert e.value.kind == QueryErrorKind.SYNTAX

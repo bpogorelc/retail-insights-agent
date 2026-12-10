@@ -428,6 +428,9 @@ class ChatSession:
         if retries or fallbacks or waited:
             parts.append(f"[yellow]{retries} retr{'ies' if retries != 1 else 'y'}, {fallbacks} fallback"
                          f"{'s' * (fallbacks != 1)}, {waited:.0f}s rate-limit wait[/]")
+        failed = sum(1 for c in calls if c.get("error"))
+        if failed:
+            parts.append(f"[red]{failed} model call{'s' * (failed != 1)} failed (service unavailable)[/]")
         if queries:
             repaired = sum(1 for q in queries if q.get("attempts", 1) > 1)
             parts.append(f"{len(queries)} quer{'ies' if len(queries) != 1 else 'y'}"

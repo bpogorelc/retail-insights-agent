@@ -25,11 +25,13 @@ from retail_agent.safety.sql_firewall import CUSTOMER_COUNT_ALIAS
 class GuardedResult:
     df: pd.DataFrame
     notes: list[str] = field(default_factory=list)
+    suppressed: int = 0   # groups hidden for having too few customers
 
 
 def guard_result(df: pd.DataFrame, settings: Settings | None = None) -> GuardedResult:
     settings = settings or get_settings()
     notes: list[str] = []
+    suppressed = 0
     pii_names = {c.split(".", 1)[1] for c in settings.pii_columns}
 
     dropped = [c for c in df.columns if str(c).lower() in pii_names]
@@ -45,6 +47,7 @@ def guard_result(df: pd.DataFrame, settings: Settings | None = None) -> GuardedR
         small = counts < k
         if small.any():
             df = df[~small].reset_index(drop=True)
+            suppressed = int(small.sum())
             notes.append(f"{int(small.sum())} group(s) with fewer than {k} customers suppressed for privacy")
 
     masked_kinds: set[str] = set()
@@ -66,4 +69,4 @@ def guard_result(df: pd.DataFrame, settings: Settings | None = None) -> GuardedR
     if masked_kinds:
         notes.append("masked values that looked like personal data: " + ", ".join(sorted(masked_kinds)))
 
-    return GuardedResult(df=df, notes=notes)
+    return GuardedResult(df=df, notes=notes, suppressed=suppressed)

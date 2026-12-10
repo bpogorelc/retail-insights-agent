@@ -21,6 +21,10 @@ Then the query is rewritten (never trusted as written):
   * For brand-restricted users, every table is replaced by a subquery scoped to
     their brands (products by brand, order_items via product, orders and users
     via the scoped order items). A forgotten WHERE clause cannot widen access.
+  * For every user, `order_items`, `orders` and `users` only contain rows created
+    up to now. The public dataset holds rows dated a few days ahead; without
+    this cut-off, "this year" and "last 12 months" totals would depend on
+    whether each query happened to cap its dates, and differ between answers.
 
 Violations of 2-5 are reported as POLICY errors, which the agent may send back
 to the model for a corrected query (e.g. "aggregate instead of listing people").
@@ -31,6 +35,7 @@ defence in depth rather than the only line.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 import sqlglot
@@ -49,6 +54,12 @@ FORBIDDEN_NODES = (
 BLOCKED_FUNCTION_PREFIXES = ("external_query", "ml.", "ai.", "vector_search", "session_user", "appends", "changes")
 CUSTOMER_COUNT_ALIAS = "customer_count"
 CUSTOMER_ID_NAMES = {"user_id"}
+
+# A quote doubled between letters, as in 'Levi''s' (standard SQL escaping).
+_DOUBLED_QUOTE = re.compile(r"(?<=\w)''(?=\w)")
+
+# Rows dated after now (the public dataset holds a few days of them) are left out everywhere.
+_NOT_FUTURE = "created_at <= CURRENT_TIMESTAMP()"
 
 # Window functions that only rank rows and carry no values from other rows.
 _RANKING = (exp.RowNumber, exp.Rank, exp.DenseRank, exp.Ntile, exp.PercentRank, exp.CumeDist)
@@ -103,9 +114,12 @@ class SQLFirewall:
 
     # --------------------------------------------------------------- checks
     def _parse_single_select(self, sql: str) -> exp.Expression:
+        # Standard SQL escapes a quote by doubling it ('Levi''s'); BigQuery does not
+        # accept that and needs 'Levi\'s'. Normalise it rather than fail the query.
+        sql = _DOUBLED_QUOTE.sub(r"\\'", sql)
         try:
             statements = [s for s in sqlglot.parse(sql, read=DIALECT) if s is not None]
-        except sqlglot.errors.ParseError as exc:
+        except sqlglot.errors.SqlglotError as exc:  # ParseError and TokenError (e.g. an unclosed quote)
             raise QueryError(QueryErrorKind.SYNTAX, f"SQL could not be parsed: {str(exc)[:300]}") from exc
         if len(statements) != 1:
             raise _policy("Exactly one SQL statement is allowed per query.")
@@ -242,19 +256,22 @@ class SQLFirewall:
 
     def _scoped_sql(self, table: str, brands: list[str] | None) -> str:
         users_cols = ", ".join(self.users_safe_columns) or "id"
+        cap = f" {_NOT_FUTURE}"
         if brands is None:
             if table == "users":
-                return f"SELECT {users_cols} FROM {self._fq('users')}"
-            return ""  # no rewrite needed
+                return f"SELECT {users_cols} FROM {self._fq('users')} WHERE{cap}"
+            if table in ("order_items", "orders"):
+                return f"SELECT * FROM {self._fq(table)} WHERE{cap}"
+            return ""  # products: no rewrite needed
 
         brand_list = ", ".join(exp.Literal.string(b).sql(DIALECT) for b in brands)
         scoped_products = f"SELECT id FROM {self._fq('products')} WHERE brand IN ({brand_list})"
         scoped_items = f"SELECT order_id, user_id FROM {self._fq('order_items')} WHERE product_id IN ({scoped_products})"
         return {
             "products": f"SELECT * FROM {self._fq('products')} WHERE brand IN ({brand_list})",
-            "order_items": f"SELECT * FROM {self._fq('order_items')} WHERE product_id IN ({scoped_products})",
-            "orders": f"SELECT * FROM {self._fq('orders')} WHERE order_id IN (SELECT order_id FROM ({scoped_items}))",
-            "users": f"SELECT {users_cols} FROM {self._fq('users')} WHERE id IN (SELECT user_id FROM ({scoped_items}))",
+            "order_items": f"SELECT * FROM {self._fq('order_items')} WHERE product_id IN ({scoped_products}) AND{cap}",
+            "orders": f"SELECT * FROM {self._fq('orders')} WHERE order_id IN (SELECT order_id FROM ({scoped_items})) AND{cap}",
+            "users": f"SELECT {users_cols} FROM {self._fq('users')} WHERE id IN (SELECT user_id FROM ({scoped_items})) AND{cap}",
         }[table]
 
     def _rewrite_tables(self, tree: exp.Expression, cte_names: set[str], brands: list[str] | None) -> None:

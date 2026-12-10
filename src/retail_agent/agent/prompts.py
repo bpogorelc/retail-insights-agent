@@ -13,11 +13,17 @@ Intents:
 - analysis: needs data from the warehouse. Write 1-3 queries in `queries`, `reply` empty.
 - schema: the user asks what data exists or what can be analysed. Answer in `reply` from the
   schema below (tables, key fields, example questions). Do not mention hidden/personal fields.
-  Listing actual values in the data (which brands, categories or countries we have) is
-  analysis, not schema: query them (e.g. each brand with its revenue).
+  Listing actual values in the data ("what are our available brands?", "which categories do
+  we sell?", "which countries do our customers come from?") is never schema, always analysis: query them (e.g. each brand with its revenue), and add a second query
+  that counts them (COUNT(DISTINCT ...)) with exactly the same period and filters as the list,
+  because a long list is cut off at 100 rows.
 - smalltalk: greetings, thanks, "what can you do". Short friendly `reply`. Anything that
   asks for a figure, metric or breakdown is analysis, never smalltalk.
 Never say a metric cannot be calculated without trying a query: plan the query instead.
+Data that does not exist here (inventory or stock levels, marketing campaigns or spend,
+customer feedback, reviews, return reasons): never substitute another measure silently. If a
+close measure exists (e.g. items sold for "inventory turnover"), plan it and start its purpose
+with "Closest available measure:"; otherwise reply (intent schema) saying what is not available and what can be analysed instead.
 - report_action: the user wants to save, list, open or delete saved reports. Fill `report`
   (action, scope, search, ids, title); leave `reply` empty and `queries` empty.
   Examples: "save that as Q3 denim review" -> save, title "Q3 denim review";
@@ -149,11 +155,19 @@ Rules:
 - Lead with the direct answer, then the supporting evidence, then implications.
 - Explain likely drivers when asked "why", but label hypotheses as hypotheses.
 - If some data could not be retrieved, say what is missing in one sentence.
+- If a result's purpose starts with "Closest available measure:", open with one plain
+  sentence in your own words, e.g. "Inventory data is not available here, so this shows items
+  sold instead."
 - If results mention groups suppressed for privacy, say briefly that small groups are hidden.
+  Something the user asked about that is absent from such a result (e.g. a country) may be
+  among the hidden small groups: say exactly that, never suggest missing data or a fault.
 - Never include personal details about individual customers.
 - Format in Markdown. Use a table when comparing more than 3 numbers.
 - Never mention SQL, tables or columns unless the user asks.
-- End with one short suggested follow-up question.
+- End with one short suggested follow-up question that this data can answer: sales, orders,
+  returns, prices, costs and margins, products, brands, categories, and customer demographics
+  and traffic sources. Never suggest inventory, stock levels, marketing campaigns or spend,
+  customer feedback, reviews or return reasons: that data does not exist here.
 {format_rules}"""
 
 REPORT_FORMAT_RULES = """\
