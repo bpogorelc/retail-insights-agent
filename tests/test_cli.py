@@ -51,3 +51,20 @@ def test_typing_an_example_number_asks_that_question(session, monkeypatch):
     session.handle("42")  # not an example number: sent as typed
     assert asked == [session.examples[1], "42"]
 
+
+
+def test_plain_exit_words_leave_the_chat(session, monkeypatch):
+    asked = []
+    monkeypatch.setattr(session, "chat", asked.append)
+    for word in ("exit", "Quit", "bye!"):
+        with pytest.raises(EOFError):
+            session.handle(word)
+    session.handle("exit rate by country")  # a real question that starts with the word
+    assert asked == ["exit rate by country"]
+
+
+def test_switching_user_shows_the_welcome_and_their_examples(session, capsys):
+    session.cmd_user(["outdoor_mgr"])
+    out = capsys.readouterr().out
+    assert "Signed in as" in out and "Outdoor Brand Manager" in out
+    assert "Compare Columbia and Carhartt" in out and "Levi's" not in out

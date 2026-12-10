@@ -1,4 +1,4 @@
-from retail_agent.config import DEFAULT_PERSONA, get_settings, load_persona, load_users
+from retail_agent.config import DEFAULT_PERSONA, get_settings, load_persona, load_users, visible_portfolios
 
 
 def test_settings_load():
@@ -36,3 +36,13 @@ def test_broken_persona_falls_back(tmp_path):
     bad = tmp_path / "persona.yaml"
     bad.write_text("tone: [unclosed", encoding="utf-8")
     assert load_persona(replace(get_settings(), persona_file=bad)) == DEFAULT_PERSONA
+
+
+def test_portfolios_are_shown_only_when_all_their_brands_are_visible():
+    users = load_users()
+    names = lambda uid: [name for name, _, _ in visible_portfolios(users[uid], users)]  # noqa: E731
+    assert names("ceo") == ["Denim", "Outdoor"]
+    assert names("denim_mgr") == ["Denim"]          # never learns the Outdoor brands
+    assert names("outdoor_mgr") == ["Outdoor"]
+    denim = dict((n, b) for n, _, b in visible_portfolios(users["ceo"], users))["Denim"]
+    assert denim == users["denim_mgr"].brands

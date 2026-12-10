@@ -53,7 +53,7 @@ defaults:
     filter: >-
       EXTRACT(YEAR FROM oi.created_at) >= EXTRACT(YEAR FROM CURRENT_DATE()) - 1
       AND EXTRACT(DAYOFYEAR FROM oi.created_at) <= EXTRACT(DAYOFYEAR FROM CURRENT_DATE())
-    golden: [department_yoy]
+    golden: [department_yoy, brand_yoy_growth]
 
   - name: last_month
     definition: The previous complete calendar month (never the last 30 days).
@@ -69,7 +69,7 @@ metrics:
       items are the grain; never sum orders.
     sql: SUM(oi.sale_price)
     filter: oi.status NOT IN ('Cancelled', 'Returned')
-    golden: [monthly_revenue_trend, top_brands_revenue_ytd, revenue_by_country, department_yoy]
+    golden: [monthly_revenue_trend, top_brands_revenue_ytd, revenue_by_country]
 
   - name: orders
     definition: Distinct orders containing at least one counted (not cancelled or returned) item.

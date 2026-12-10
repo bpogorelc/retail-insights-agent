@@ -263,22 +263,66 @@
     - Men vs Women sales growth
   tags: [revenue, department, yoy]
   sql: |
-    SELECT p.department,
-           EXTRACT(YEAR FROM oi.created_at) AS year,
-           ROUND(SUM(oi.sale_price), 2) AS revenue,
-           COUNT(DISTINCT oi.order_id) AS orders
-    FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
-    JOIN `bigquery-public-data.thelook_ecommerce.products` p ON p.id = oi.product_id
-    WHERE oi.status NOT IN ('Cancelled', 'Returned')
-      AND EXTRACT(YEAR FROM oi.created_at) >= EXTRACT(YEAR FROM CURRENT_DATE()) - 1
-      AND EXTRACT(DAYOFYEAR FROM oi.created_at) <= EXTRACT(DAYOFYEAR FROM CURRENT_DATE())
-    GROUP BY p.department, year
-    ORDER BY p.department, year
+    WITH ytd AS (
+      SELECT p.department,
+             ROUND(SUM(IF(EXTRACT(YEAR FROM oi.created_at) = EXTRACT(YEAR FROM CURRENT_DATE()), oi.sale_price, 0)), 2) AS revenue_this_year,
+             ROUND(SUM(IF(EXTRACT(YEAR FROM oi.created_at) = EXTRACT(YEAR FROM CURRENT_DATE()) - 1, oi.sale_price, 0)), 2) AS revenue_last_year,
+             COUNT(DISTINCT IF(EXTRACT(YEAR FROM oi.created_at) = EXTRACT(YEAR FROM CURRENT_DATE()), oi.order_id, NULL)) AS orders_this_year,
+             COUNT(DISTINCT IF(EXTRACT(YEAR FROM oi.created_at) = EXTRACT(YEAR FROM CURRENT_DATE()) - 1, oi.order_id, NULL)) AS orders_last_year
+      FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+      JOIN `bigquery-public-data.thelook_ecommerce.products` p ON p.id = oi.product_id
+      WHERE oi.status NOT IN ('Cancelled', 'Returned')
+        AND EXTRACT(YEAR FROM oi.created_at) >= EXTRACT(YEAR FROM CURRENT_DATE()) - 1
+        AND EXTRACT(DAYOFYEAR FROM oi.created_at) <= EXTRACT(DAYOFYEAR FROM CURRENT_DATE())
+      GROUP BY p.department
+    )
+    SELECT department, revenue_this_year, revenue_last_year,
+           ROUND(SAFE_DIVIDE(revenue_this_year - revenue_last_year, revenue_last_year) * 100, 1) AS revenue_growth_pct,
+           orders_this_year, orders_last_year
+    FROM ytd
+    ORDER BY revenue_growth_pct DESC
   report: |
-    Year-to-date vs the same period last year (like-for-like), growth % per
-    department, and which department drives total growth.
+    Year-to-date vs the same period last year (like-for-like), one row per
+    department: revenue and orders in both periods and growth %. Say which
+    department grew faster and which drives total growth.
   approved_by: analytics-team
-  approved_on: 2026-12-05
+  approved_on: 2026-12-10
+
+- id: brand_yoy_growth
+  question: Which brands grew fastest this year compared with the same period last year?
+  paraphrases:
+    - Fastest growing brands year over year
+    - Brand revenue growth versus last year
+    - Which brands are growing or declining
+  tags: [revenue, brand, yoy, growth]
+  sql: |
+    WITH ytd AS (
+      SELECT p.brand,
+             ROUND(SUM(IF(EXTRACT(YEAR FROM oi.created_at) = EXTRACT(YEAR FROM CURRENT_DATE()), oi.sale_price, 0)), 2) AS revenue_this_year,
+             ROUND(SUM(IF(EXTRACT(YEAR FROM oi.created_at) = EXTRACT(YEAR FROM CURRENT_DATE()) - 1, oi.sale_price, 0)), 2) AS revenue_last_year,
+             COUNT(DISTINCT IF(EXTRACT(YEAR FROM oi.created_at) = EXTRACT(YEAR FROM CURRENT_DATE()), oi.order_id, NULL)) AS orders_this_year,
+             COUNT(DISTINCT IF(EXTRACT(YEAR FROM oi.created_at) = EXTRACT(YEAR FROM CURRENT_DATE()) - 1, oi.order_id, NULL)) AS orders_last_year
+      FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+      JOIN `bigquery-public-data.thelook_ecommerce.products` p ON p.id = oi.product_id
+      WHERE oi.status NOT IN ('Cancelled', 'Returned')
+        AND EXTRACT(YEAR FROM oi.created_at) >= EXTRACT(YEAR FROM CURRENT_DATE()) - 1
+        AND EXTRACT(DAYOFYEAR FROM oi.created_at) <= EXTRACT(DAYOFYEAR FROM CURRENT_DATE())
+      GROUP BY p.brand
+    )
+    SELECT brand, revenue_this_year, revenue_last_year,
+           ROUND(SAFE_DIVIDE(revenue_this_year - revenue_last_year, revenue_last_year) * 100, 1) AS revenue_growth_pct,
+           orders_this_year, orders_last_year
+    FROM ytd
+    WHERE revenue_last_year >= 1000
+    ORDER BY revenue_growth_pct DESC
+    LIMIT 20
+  report: |
+    Year-to-date vs the same period last year (like-for-like), ranked by
+    growth %. Brands with under $1,000 revenue last year are left out: their
+    growth % is noise. Name the fastest growers and any large brand that shrank;
+    table with revenue in both periods, growth % and orders.
+  approved_by: analytics-team
+  approved_on: 2026-12-10
 
 - id: revenue_change_drivers
   question: Why did revenue change last month?

@@ -1,5 +1,8 @@
 # Access table: which brands each user may analyse.
 # Brand is the only access dimension. "*" means all brands (executives).
+# `portfolio` names the brands a manager is responsible for, so questions such
+# as "compare the Denim and Outdoor portfolios" can be answered. A user only
+# learns about portfolios whose brands they can already see.
 # The SQL firewall injects a brand filter into every query a user runs.
 #
 # In production this mapping comes from the identity provider (group
@@ -15,8 +18,10 @@ users:
     display_name: Denim Brand Manager
     role: brand_manager
     brands: ["Levi's", "Calvin Klein"]
+    portfolio: Denim
 
   outdoor_mgr:
     display_name: Outdoor Brand Manager
     role: brand_manager
     brands: ["Columbia", "Carhartt"]
+    portfolio: Outdoor

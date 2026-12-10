@@ -261,3 +261,18 @@ def test_pii_in_model_output_is_scrubbed():
     out = run(g, "q")
     assert "jane@corp.com" not in out["answer"] and "REDACTED" in out["answer"]
     assert "jane@corp.com" not in str(out["history"])
+
+
+def test_planner_knows_the_brand_portfolios_the_user_may_see():
+    g, llm, _ = make([analysis_plan(f"SELECT revenue FROM {D}.order_items` oi"), "ok"],
+                     {"revenue": REVENUE})
+    run(g, "compare the Denim and Outdoor portfolios")
+    prompt = llm.calls[0]["prompt"]
+    assert "Denim (managed by Denim Brand Manager): Levi's, Calvin Klein" in prompt
+    assert "Outdoor (managed by Outdoor Brand Manager): Columbia, Carhartt" in prompt
+
+    g, llm, _ = make([analysis_plan(f"SELECT revenue FROM {D}.order_items` oi"), "ok"],
+                     {"revenue": REVENUE})
+    run(g, "how is my portfolio doing", user="denim_mgr")
+    prompt = llm.calls[0]["prompt"]
+    assert "Denim (managed by" in prompt and "Columbia" not in prompt

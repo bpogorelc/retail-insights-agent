@@ -33,7 +33,7 @@ users).
 | Observability | Implemented | One JSON trace per turn (node timeline, model calls, cost, queries, safety events). Trace id in logs. `/trace`, `/stats`, `/rate`. |
 | Golden bucket | Implemented (seed set) | 12 analyst-style Question → SQL → Report trios. Embedding retrieval with a lexical fallback. Validation against the firewall and BigQuery. A business glossary (18 metric, period and dimension definitions) in every planner prompt, checked against the trios so the two cannot drift. |
 | Learning loop | Implemented + design | Per-user preference memory (screened). Up-voted answers exported as golden candidates for analyst review. |
-| QA / evaluation | Implemented | 280 offline tests, run by CI on every push. Live evaluation harness: 27 cases (accuracy against SQL ground truth, safety, behaviour), including multi-turn follow-ups and reports. |
+| QA / evaluation | Implemented | 292 offline tests, run by CI on every push. Live evaluation harness: 27 cases (accuracy against SQL ground truth, safety, behaviour), including multi-turn follow-ups and reports. |
 | Persona / tone | Implemented + design | Persona as config, re-read every turn. Quality gate (lint + behavioural fixtures + optional judge) with promote / rollback. AppConfig + validator Lambda in production. |
 
 ## Setup
@@ -66,6 +66,7 @@ Any value can be overridden with an `AGENT_*` environment variable (see `.env.ex
 ```bash
 python -m retail_agent --user ceo          # all brands
 python -m retail_agent --user denim_mgr    # Levi's and Calvin Klein only
+python -m retail_agent --user outdoor_mgr  # Columbia and Carhartt only
 ```
 
 Users and their brands are in `config/users.yaml`. At sign-in the agent shows
@@ -85,7 +86,7 @@ Chat commands:
 | `/stats [days]` | Usage, quality, latency and cost metrics, plus today's model quota |
 | `/rate up\|down [comment]` | Feedback on the last answer |
 | `/persona` | The active persona |
-| `/new`, `/exit` | New conversation, leave |
+| `/new`, `/exit` | New conversation, leave (plain `exit` or `quit` also leaves) |
 
 ### Example session
 

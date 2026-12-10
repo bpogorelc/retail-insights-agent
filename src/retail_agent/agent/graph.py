@@ -59,9 +59,9 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from retail_agent.agent import prompts
-from retail_agent.agent.derived import derived_figures
+from retail_agent.agent.derived import derived_figures, is_top_n
 from retail_agent.agent.models import AgentState, LLMCall, Plan, QueryRecord, Repair
-from retail_agent.config import Settings, User, load_persona
+from retail_agent.config import Settings, User, load_persona, visible_portfolios
 from retail_agent.golden import GoldenStore, examples_block, report_guidance
 from retail_agent.llm import ChatModel, LLMError, LLMResponse
 from retail_agent.memory import PreferenceStore
@@ -220,6 +220,13 @@ def _access_text(user: User) -> str:
     return "only these brands: " + ", ".join(user.brands) + " (all other brands are hidden from this user)"
 
 
+def _portfolios_text(user: User, users: dict[str, User]) -> str:
+    found = visible_portfolios(user, users)
+    if not found:
+        return "(none)"
+    return "; ".join(f"{name} (managed by {mgr}): {', '.join(brands)}" for name, mgr, brands in found)
+
+
 def _succeeded(q: QueryRecord) -> bool:
     return q["status"] in ("ok", "empty_ok")
 
@@ -319,6 +326,7 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             today=_today(),
             user_name=user.display_name,
             access=_access_text(user),
+            portfolios=_portfolios_text(user, deps.users),
             preferences=preferences_text(user.user_id),
             examples=examples_block(matches),
             history=_format_history(state.get("history", [])),
@@ -517,7 +525,9 @@ def build_graph(deps: AgentDeps, checkpointer=None):
                 truncated=res.truncated,
                 bytes_processed=res.bytes_processed,
                 privacy_notes=guarded.notes,
-                derived=derived_figures(df, complete=not res.truncated) if status == "ok" else [],
+                derived=derived_figures(df, complete=not res.truncated,
+                                        top_n=is_top_n(checked.sql, len(res.df)))
+                if status == "ok" else [],
                 error="",
                 error_kind="",
             )

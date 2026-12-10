@@ -87,3 +87,13 @@ def test_missing_glossary_file_is_empty(tmp_path):
 def test_cli_check_passes(capsys):
     assert _main(["check"]) == 0
     assert "0 problem(s)" in capsys.readouterr().out
+
+
+def test_planner_rules_cover_corrections_medians_and_value_lists():
+    from retail_agent.agent import prompts
+    text = prompts.PLANNER_SYSTEM
+    assert '"no, the median"' in text                       # a correction, not smalltalk
+    assert "APPROX_QUANTILES" in text                       # medians are computable
+    assert "Never say a metric cannot be calculated" in text
+    assert "Listing actual values in the data" in text      # "which brands do we have" runs a query
+    assert "never one row per period" in text

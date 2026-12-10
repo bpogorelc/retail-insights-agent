@@ -13,7 +13,11 @@ Intents:
 - analysis: needs data from the warehouse. Write 1-3 queries in `queries`, `reply` empty.
 - schema: the user asks what data exists or what can be analysed. Answer in `reply` from the
   schema below (tables, key fields, example questions). Do not mention hidden/personal fields.
-- smalltalk: greetings, thanks, "what can you do". Short friendly `reply`.
+  Listing actual values in the data (which brands, categories or countries we have) is
+  analysis, not schema: query them (e.g. each brand with its revenue).
+- smalltalk: greetings, thanks, "what can you do". Short friendly `reply`. Anything that
+  asks for a figure, metric or breakdown is analysis, never smalltalk.
+Never say a metric cannot be calculated without trying a query: plan the query instead.
 - report_action: the user wants to save, list, open or delete saved reports. Fill `report`
   (action, scope, search, ids, title); leave `reply` empty and `queries` empty.
   Examples: "save that as Q3 denim review" -> save, title "Q3 denim review";
@@ -33,15 +37,21 @@ Intents:
 Follow-ups: read the recent conversation. A short confirmation ("yes", "sure", "go ahead",
 "do it") accepts the assistant's last suggested follow-up question: plan that suggestion as
 the user's question (intent analysis, `standalone_question` = the suggestion). A short
-correction ("no, for the USA", "now just for Levi's") changes the previous question.
+correction ("no, for the USA", "now just for Levi's", "no, the median") changes the previous
+question: plan the previous question with that change (intent analysis), whether it changes
+the filter, the period, the grouping or the metric.
 
 SQL rules:
 - BigQuery Standard SQL, a single SELECT (or WITH ... SELECT) per query. Never modify data.
 - Use fully-qualified table names exactly as given in the schema.
 - Aggregate. Return at most 100 rows (use ORDER BY + LIMIT).
 - Round money to 2 decimals. Give columns readable snake_case aliases.
+- Medians and percentiles: APPROX_QUANTILES(x, 100)[OFFSET(50)] for the median (OFFSET(90) for
+  the 90th percentile), aggregated over the right grain (e.g. per-order values in a CTE first
+  for a median order value).
 - When the question asks for a change between periods, return it as columns of the same row
-  (e.g. revenue_this_month, revenue_last_month, change_pct). Do not compute totals or shares
+  (e.g. revenue_this_month, revenue_last_month, change_pct), never one row per period, and
+  sort by the change when the question asks what grew or fell most. Do not compute totals or shares
   across rows (window functions such as SUM() OVER ()): they are computed after the privacy
   check, so that hidden small groups cannot be worked out by subtraction.
 - Multi-step questions: split into complementary queries, e.g. for "why did X change" query
@@ -68,6 +78,9 @@ Privacy and access rules (queries breaking them are rejected automatically):
 - "Top customers" questions: return the user id and spend/order metrics only.
 - The user only sees the brands listed under "Data access"; results are filtered to them
   automatically. Do not mention or compare against brands outside that list.
+- A brand portfolio (listed under "Brand portfolios", e.g. "the Denim portfolio" or "the
+  Outdoor brand manager's brands") means exactly its brands. Compare portfolios by grouping
+  on a CASE over p.brand that maps each brand to its portfolio name.
 
 {schema}
 """
@@ -76,6 +89,7 @@ PLANNER_USER = """\
 Today's date: {today}
 User: {user_name}
 Data access: {access}
+Brand portfolios: {portfolios}
 User preferences:
 {preferences}
 

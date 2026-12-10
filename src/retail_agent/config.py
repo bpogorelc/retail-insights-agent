@@ -222,10 +222,24 @@ class User:
     display_name: str
     role: str
     brands: tuple[str, ...]
+    portfolio: str = ""   # name of the brand portfolio this user manages, e.g. "Denim"
 
     @property
     def unrestricted(self) -> bool:
         return "*" in self.brands
+
+
+def visible_portfolios(user: User, users: dict[str, User]) -> list[tuple[str, str, tuple[str, ...]]]:
+    """Brand portfolios (name, manager, brands) this user may see: only those
+    whose brands are all inside the user's own access, so naming a portfolio
+    never reveals brands the user cannot analyse."""
+    out = []
+    for u in users.values():
+        if not u.portfolio or not u.brands or u.unrestricted:
+            continue
+        if user.unrestricted or set(u.brands) <= set(user.brands):
+            out.append((u.portfolio, u.display_name, u.brands))
+    return sorted(out)
 
 
 def load_users(settings: Settings | None = None) -> dict[str, User]:
@@ -239,6 +253,7 @@ def load_users(settings: Settings | None = None) -> dict[str, User]:
             display_name=u.get("display_name", uid),
             role=u.get("role", "user"),
             brands=tuple(str(b) for b in (u.get("brands") or [])),
+            portfolio=str(u.get("portfolio") or ""),
         )
         for uid, u in data.items()
     }

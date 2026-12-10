@@ -45,6 +45,9 @@ STATUS_STYLE = {"ok": "green", "empty_ok": "yellow", "empty": "yellow", "error":
 
 # /help, grouped for business users: everyday commands first, then the ones
 # that show how an answer was produced.
+# Typed without the slash, these leave the chat instead of being sent to the agent.
+EXIT_WORDS = {"exit", "quit", "bye", "goodbye"}
+
 HELP_SECTIONS: list[tuple[str, list[str]]] = [
     ("Everyday", ["/examples", "/reports", "/memory", "/forget", "/new", "/whoami", "/exit"]),
     ("Behind the answer", ["/sql", "/trace", "/rate", "/schema", "/persona", "/stats", "/user", "/help"]),
@@ -144,7 +147,20 @@ class ChatSession:
         # Never carry one user's conversation into another user's session.
         self.thread_id = self._new_thread()
         self.last_turn = None
-        console.print(f"Switched to [bold]{self.user.display_name}[/]. New conversation started.")
+        self.welcome()
+        console.print("[dim]New conversation started.[/]")
+
+    def welcome(self) -> None:
+        """The sign-in panel and example questions, at start-up and after /user."""
+        console.print(
+            Panel.fit(
+                f"Retail Insights Agent v{__version__}\n"
+                f"Signed in as [bold]{self.user.display_name}[/]. Ask anything about sales, products, "
+                "orders or customers.\nType /help for commands.",
+                border_style="cyan",
+            )
+        )
+        self.cmd_examples([])
 
     def cmd_new(self, _: list[str]) -> None:
         self.thread_id = self._new_thread()
@@ -331,6 +347,8 @@ class ChatSession:
                 return
             entry[0](args)
             return
+        if text.lower().rstrip(".!") in EXIT_WORDS:
+            self.cmd_exit([])
         if text.isdigit() and 1 <= int(text) <= len(self.examples):
             text = self.examples[int(text) - 1]
             console.print(f"[dim]you asked: {text}[/]")
@@ -470,15 +488,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     session = ChatSession(users[args.user])
-    console.print(
-        Panel.fit(
-            f"Retail Insights Agent v{__version__}\n"
-            f"Signed in as [bold]{session.user.display_name}[/]. Ask anything about sales, products, "
-            "orders or customers.\nType /help for commands.",
-            border_style="cyan",
-        )
-    )
-    session.cmd_examples([])
+    session.welcome()
 
     while True:
         try:

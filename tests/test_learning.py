@@ -26,6 +26,17 @@ def test_seed_trios_load_with_unique_ids():
     assert all(t.question and t.sql and t.report for t in SEED)
 
 
+def test_year_over_year_trios_return_one_row_per_item():
+    """Period changes are columns of the same row, so a long list is never cut
+    off half way between this year's and last year's rows."""
+    by_id = {t.id: t for t in SEED}
+    for tid in ("department_yoy", "brand_yoy_growth"):
+        sql = by_id[tid].sql
+        assert "revenue_growth_pct" in sql and "revenue_last_year" in sql
+        assert "GROUP BY p.department, year" not in sql and ", year" not in sql.split("GROUP BY")[-1]
+    assert "ORDER BY revenue_growth_pct DESC" in by_id["brand_yoy_growth"].sql
+
+
 @pytest.mark.parametrize("trio", SEED, ids=lambda t: t.id)
 @pytest.mark.parametrize("user", [CEO, DENIM], ids=["ceo", "restricted"])
 def test_every_golden_sql_passes_the_firewall(firewall, trio, user):
