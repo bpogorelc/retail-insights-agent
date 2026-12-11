@@ -103,6 +103,16 @@ cases:
     question: Year by year, what percentage of the prior year's customers failed to purchase again?
 
   # ------------------------------------------ accuracy: glossary only (no trio)
+  - id: acc_states
+    kind: accuracy
+    reference: state_spend_comparison
+    question: Do customers from Texas spend less per head than customers from California, and why?
+
+  - id: acc_quarter
+    kind: accuracy
+    reference: quarterly_performance
+    question: How did each product category do last quarter versus the quarter before?
+
   - id: acc_gl_churn_12m
     kind: accuracy
     question: How many of our customers did we lose over the past twelve months, as a churn rate?

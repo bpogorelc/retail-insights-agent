@@ -456,3 +456,80 @@
     churn means no longer buying it.
   approved_by: analytics-team
   approved_on: 2026-12-11
+
+- id: state_spend_comparison
+  question: Why do customers in one state spend less than customers in another?
+  paraphrases:
+    - Compare spend per customer between two states
+    - Which state's shoppers are underspending
+    - Customer spending by state within a country
+  tags: [customers, geography, state, spend, why]
+  sql: |
+    SELECT u.state,
+           COUNT(DISTINCT u.id) AS customer_count,
+           ROUND(SUM(oi.sale_price), 2) AS revenue,
+           COUNT(DISTINCT oi.order_id) AS orders,
+           ROUND(SAFE_DIVIDE(SUM(oi.sale_price), COUNT(DISTINCT u.id)), 2) AS revenue_per_customer,
+           ROUND(SAFE_DIVIDE(COUNT(DISTINCT oi.order_id), COUNT(DISTINCT u.id)), 2) AS orders_per_customer,
+           ROUND(SAFE_DIVIDE(SUM(oi.sale_price), COUNT(DISTINCT oi.order_id)), 2) AS average_order_value,
+           ROUND(AVG(oi.sale_price), 2) AS average_item_price
+    FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+    JOIN `bigquery-public-data.thelook_ecommerce.users` u ON u.id = oi.user_id
+    WHERE oi.status NOT IN ('Cancelled', 'Returned')
+      AND DATE(oi.created_at) >= DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH)
+      AND u.state IN ('Texas', 'California')
+    GROUP BY u.state
+    ORDER BY revenue_per_customer
+  report: |
+    "Underspending" means lower revenue per customer, not lower total revenue.
+    Break revenue per customer into orders per customer x average order value
+    (and average item price) and say which one explains the gap. If revenue per
+    customer is not lower, say so plainly: the gap in totals is the number of
+    customers. A second query by product category for both states (with
+    customer_count) shows mix differences; label causes beyond the data as
+    hypotheses.
+  approved_by: analytics-team
+  approved_on: 2026-12-11
+
+- id: quarterly_performance
+  question: How did last quarter perform compared with the quarter before?
+  paraphrases:
+    - Quarterly business review by product category
+    - Report on Q1 performance with actions for Q2
+    - Quarter over quarter revenue and margin
+  tags: [revenue, margin, quarter, report, category]
+  sql: |
+    WITH q AS (
+      SELECT p.category,
+             SUM(IF(DATE_TRUNC(DATE(oi.created_at), QUARTER) = DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 QUARTER), QUARTER), oi.sale_price, 0)) AS revenue_quarter,
+             SUM(IF(DATE_TRUNC(DATE(oi.created_at), QUARTER) = DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 2 QUARTER), QUARTER), oi.sale_price, 0)) AS revenue_prior_quarter,
+             SUM(IF(DATE_TRUNC(DATE(oi.created_at), QUARTER) = DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 QUARTER), QUARTER), oi.sale_price - p.cost, 0)) AS margin_quarter,
+             COUNT(DISTINCT IF(DATE_TRUNC(DATE(oi.created_at), QUARTER) = DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 QUARTER), QUARTER), oi.order_id, NULL)) AS orders_quarter,
+             COUNT(DISTINCT IF(DATE_TRUNC(DATE(oi.created_at), QUARTER) = DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 2 QUARTER), QUARTER), oi.order_id, NULL)) AS orders_prior_quarter
+      FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+      JOIN `bigquery-public-data.thelook_ecommerce.products` p ON p.id = oi.product_id
+      WHERE oi.status NOT IN ('Cancelled', 'Returned')
+        AND DATE(oi.created_at) >= DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 2 QUARTER), QUARTER)
+        AND DATE(oi.created_at) < DATE_TRUNC(CURRENT_DATE(), QUARTER)
+      GROUP BY p.category
+    )
+    SELECT category,
+           ROUND(revenue_quarter, 2) AS revenue_quarter,
+           ROUND(revenue_prior_quarter, 2) AS revenue_prior_quarter,
+           ROUND(revenue_quarter - revenue_prior_quarter, 2) AS revenue_change,
+           ROUND(SAFE_DIVIDE(revenue_quarter - revenue_prior_quarter, revenue_prior_quarter) * 100, 1) AS revenue_change_pct,
+           orders_quarter,
+           orders_prior_quarter,
+           ROUND(SAFE_DIVIDE(margin_quarter, revenue_quarter) * 100, 1) AS margin_pct_quarter
+    FROM q
+    ORDER BY revenue_quarter DESC
+  report: |
+    The quarter against the quarter before, one row per category with both
+    quarters as columns. Executive summary: total revenue and its change, then
+    the categories that drove most of the change (both directions) and margin.
+    Recommended actions for the next quarter follow from those findings. For a
+    named quarter ("Q1"), use the most recent complete one and compare it with
+    the quarter before it; say which quarters were compared.
+  approved_by: analytics-team
+  approved_on: 2026-12-11
+

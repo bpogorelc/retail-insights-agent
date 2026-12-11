@@ -25,7 +25,7 @@ defaults:
       including today, and say so in the answer. Never default to all time.
     filter: DATE(oi.created_at) >= DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH)
     golden: [gross_margin_by_category, return_rate_by_category, revenue_by_traffic_source,
-             revenue_by_country, repeat_customer_rate, spend_by_age_band]
+             revenue_by_country, repeat_customer_rate, spend_by_age_band, state_spend_comparison]
 
   - name: monthly_trend_period
     aliases: [month by month, monthly, trend, recently, per month]
@@ -55,6 +55,21 @@ defaults:
       AND EXTRACT(DAYOFYEAR FROM oi.created_at) <= EXTRACT(DAYOFYEAR FROM CURRENT_DATE())
     golden: [department_yoy, brand_yoy_growth]
 
+  - name: quarter
+    aliases: [Q1, Q2, Q3, Q4, last quarter, this quarter, quarterly]
+    definition: >-
+      A calendar quarter. "Last quarter" or a named quarter ("Q1") is the most
+      recent complete one; a quarterly review compares it with the quarter before,
+      with both quarters as columns of the same row. For a named quarter, write
+      its dates as literals worked out from today's date (Q1 2026 = DATE
+      '2026-01-01' up to DATE '2026-04-01', compared with Q4 2025) instead of
+      counting quarters back with INTERVAL, and name both quarters with their
+      years in the purpose.
+    filter: >-
+      DATE(oi.created_at) >= DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 2 QUARTER), QUARTER)
+      AND DATE(oi.created_at) < DATE_TRUNC(CURRENT_DATE(), QUARTER)
+    golden: [quarterly_performance]
+
   - name: last_month
     definition: The previous complete calendar month (never the last 30 days).
     filter: >-
@@ -69,7 +84,7 @@ metrics:
       items are the grain; never sum orders.
     sql: SUM(oi.sale_price)
     filter: oi.status NOT IN ('Cancelled', 'Returned')
-    golden: [monthly_revenue_trend, top_brands_revenue_ytd, revenue_by_country]
+    golden: [monthly_revenue_trend, top_brands_revenue_ytd, revenue_by_country, state_spend_comparison]
 
   - name: orders
     definition: Distinct orders containing at least one counted (not cancelled or returned) item.
@@ -82,7 +97,7 @@ metrics:
     definition: Revenue divided by orders, on the same counted items.
     sql: SAFE_DIVIDE(SUM(oi.sale_price), COUNT(DISTINCT oi.order_id))
     filter: oi.status NOT IN ('Cancelled', 'Returned')
-    golden: [average_order_value_trend]
+    golden: [average_order_value_trend, state_spend_comparison]
 
   - name: gross_margin
     aliases: [margin, profit, profitability]
@@ -153,14 +168,15 @@ metrics:
   - name: revenue_per_customer
     definition: Revenue divided by the distinct customers who generated it.
     sql: SAFE_DIVIDE(SUM(oi.sale_price), COUNT(DISTINCT u.id))
-    golden: [revenue_by_traffic_source, spend_by_age_band]
+    golden: [revenue_by_traffic_source, spend_by_age_band, state_spend_comparison]
 
 dimensions:
   - name: country
     aliases: [market, markets, geography, region]
     definition: >-
       Group by users.country only. Add users.state only when the question asks
-      for states or regions within a country.
+      for states or regions within a country. "Underspending" means lower revenue
+      per customer, not lower total revenue.
     sql: u.country
     golden: [revenue_by_country]
 

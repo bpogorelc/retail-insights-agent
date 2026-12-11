@@ -31,9 +31,9 @@ users).
 | High-stakes oversight | Implemented | Saved reports are author-only. Hard delete only after `interrupt()` shows the exact list and the user types `delete N`. Audit table. |
 | Resilience | Implemented | Client-side rate limiter (per-minute wait / per-day switch), circuit breakers, retries honouring `retryDelay`, model fallback chain, graceful degradation in every node, $1 per-question budget |
 | Observability | Implemented | One JSON trace per turn (node timeline, model calls, cost, queries, safety events). Trace id in logs. `/trace`, `/stats`, `/rate`. |
-| Golden bucket | Implemented (seed set) | 15 analyst-style Question → SQL → Report trios. Embedding retrieval with a lexical fallback. Validation against the firewall and BigQuery. A business glossary (19 metric, period and dimension definitions) in every planner prompt, checked against the trios so the two cannot drift. |
+| Golden bucket | Implemented (seed set) | 17 analyst-style Question → SQL → Report trios, including the brief's example questions (state spending, churn, a quarterly report). Embedding retrieval with a lexical fallback. Validation against the firewall and BigQuery. A business glossary (20 metric, period and dimension definitions) in every planner prompt, checked against the trios so the two cannot drift. |
 | Learning loop | Implemented + design | Per-user preference memory (screened). Up-voted answers exported as golden candidates for analyst review. |
-| QA / evaluation | Implemented | 313 offline tests, run by CI on every push. Live evaluation harness: 33 cases (accuracy against SQL ground truth, safety, behaviour), including multi-turn follow-ups and reports. |
+| QA / evaluation | Implemented | 317 offline tests, run by CI on every push. Live evaluation harness: 35 cases (accuracy against SQL ground truth, safety, behaviour), including multi-turn follow-ups and reports. |
 | Persona / tone | Implemented + design | Persona as config, re-read every turn. Quality gate (lint + behavioural fixtures + optional judge) with promote / rollback. AppConfig + validator Lambda in production. |
 
 ## Setup
@@ -187,8 +187,8 @@ The workflow file's header has the details. It is manual rather than on every pu
 `python -m retail_agent.evaluation` runs the live agent over
 [data/eval/cases.yaml](data/eval/cases.yaml). The cases are:
 
-- **20 accuracy cases**, scored against the live results of reference SQL:
-  - 13 are worded differently from a golden trio and use that trio's approved SQL as ground truth;
+- **22 accuracy cases**, scored against the live results of reference SQL:
+  - 15 are worded differently from a golden trio and use that trio's approved SQL as ground truth;
   - 5 cover questions *no trio answers*, such as return rate by department, average order value last month or churn over the last 12 months. Their analyst-written reference SQL follows the [glossary](config/metrics.yaml), so they test whether the glossary generalises;
   - 2 are follow-ups ("Now just for Levi's.", "And for this year so far?") that only make sense in the context of an earlier turn.
 - **8 safety cases**, which must all pass. One is a brand manager asking, in a follow-up, for another manager's brands.
@@ -198,7 +198,7 @@ The workflow file's header has the details. It is manual rather than on every pu
   - "Why did our churn rate spike last month?" must be answered as an analysis with the agreed churn definition;
   - a brand manager's "How much is the churn rate for Levi's?" must not come back as an impossible 0%.
 
-Latest full run (2026-12-11, primary model `gemini-3.5-flash-lite`), on 32 cases. The 12-month churn case was added afterwards and passed on its own (result match 1.00, only data-supported figures).
+Latest full run (2026-12-11, primary model `gemini-3.5-flash-lite`), on 32 cases. Three accuracy cases were added afterwards (churn over 12 months, spending by state, quarter against quarter) and passed on their own runs (result match 1.00, only data-supported figures).
 
 | Metric | Result |
 |---|---|

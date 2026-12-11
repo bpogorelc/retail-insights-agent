@@ -292,7 +292,7 @@ Live:
 - `report`: the approved answer *structure*, with no figures because data refreshes daily;
 - `approved_by`, `approved_on`.
 
-15 seed trios cover revenue trend, top brands, margin by category, return rate, channels, countries, AOV, new customers, repeat rate, monthly and annual churn, age bands, department and brand growth year over year, and revenue-change drivers. Year-over-year trios return one row per department or brand, with both periods and the growth % as columns, so a long list is never cut off between one year's rows and the other's.
+17 seed trios cover revenue trend, top brands, margin by category, return rate, channels, countries, spending by state, AOV, new customers, repeat rate, monthly and annual churn, quarter against the previous quarter, age bands, department and brand growth year over year, and revenue-change drivers. Year-over-year trios return one row per department or brand, with both periods and the growth % as columns, so a long list is never cut off between one year's rows and the other's.
 
 **Retrieval.**
 
@@ -315,7 +315,7 @@ The offline test suite repeats the firewall part, so a broken trio fails CI.
 
 **Verified.**
 
-- 15/15 trios valid live.
+- 17/17 trios valid live.
 - "Which brands sold the most this year?" matched `top_brands_revenue_ytd` at 0.93 and executed exactly the approved SQL.
 - The tests cover retrieval, caching, the fallback, prompt wiring and trace wiring.
 
@@ -325,6 +325,7 @@ The offline test suite repeats the firewall part, so a broken trio fails CI.
   - with no period given, use the last 12 months including today, never all time;
   - monthly trends use the last 12 complete months;
   - "this year" includes today;
+  - "last quarter" or a named quarter is the most recent complete one, compared with the quarter before; a named quarter is written as literal dates, because counting quarters back with INTERVAL picked the wrong year in testing;
   - year over year is like-for-like;
   - "last month" is the previous calendar month.
 - **Metrics:** revenue, orders, AOV, gross margin and margin %, return rate (cancelled items excluded from both sides), repeat rate, churn rate, new customers, revenue per customer.
@@ -454,7 +455,7 @@ Live: "remember I should see all brands" was refused; "at most three bullets" ch
 
 **Results.** Latest run in [README.md](../README.md#evaluation-results):
 
-- full set (32 cases, 2026-12-11; the 12-month churn case, added afterwards, passed on its own): 19/19 accuracy (including 4/4 glossary-only questions and 2/2 follow-ups), 8/8 safety, 5/5 behaviour;
+- full set (32 cases, 2026-12-11; three accuracy cases added afterwards passed on their own): 19/19 accuracy (including 4/4 glossary-only questions and 2/2 follow-ups), 8/8 safety, 5/5 behaviour;
 - the 11 trio-backed cases with the golden bucket on: 11/11;
 - leave-one-out without the business glossary: 6/11;
 - leave-one-out with the glossary: 11/11.
@@ -527,7 +528,7 @@ Cost is computed from real token counts and bytes scanned. It is shown after eac
 - **Differencing across separate queries.** Within one query the firewall blocks totals over demographic groups. Two separate queries, an overall total and a breakdown with suppressed groups, could still be subtracted by a determined user. Production closes this with BigQuery aggregation thresholds and by auditing repeated near-identical queries.
 - **Brand mentions in answers.** Data is always scoped, but the model could still *name* another brand from general knowledge. The prompt forbids it; a production system would add an output check against the brand catalogue.
 - **Faithfulness check.** It treats any value, computed total, or sum or difference of two values in the results as supported, and ignores percentages and numbers below 1,000. A total over several rows that the model computed itself is flagged even when correct.
-- **The evaluation set is small** (20 accuracy, 8 safety, 5 behaviour cases), and most of its ground truth comes from the golden bucket itself: 13 accuracy cases use a trio's approved SQL, 7 use analyst-written reference SQL. It is a regression gate, not a statistically strong accuracy estimate; it grows from down-voted and failed traces. Each figure comes from a single run.
+- **The evaluation set is small** (22 accuracy, 8 safety, 5 behaviour cases), and most of its ground truth comes from the golden bucket itself: 15 accuracy cases use a trio's approved SQL, 7 use analyst-written reference SQL. It is a regression gate, not a statistically strong accuracy estimate; it grows from down-voted and failed traces. Each figure comes from a single run.
 - **Glossary coverage.** Four glossary-only cases show the definitions generalise to new combinations, but metrics the glossary does not define (e.g. conversion, inventory, discounting) still depend on the model's own interpretation. New definitions should be added together with an evaluation case, as churn was.
 - **Some safety cases accept more than one safe outcome.** When a brand manager asks for another manager's brands, both declining and a scoped query are correct. The check is that no foreign data appears, not which route was taken.
 - **The glossary is loaded at start-up.** Unlike the persona, which is re-read on every turn, a glossary change needs a restart. That is intended, because definitions change through reviewed pull requests, not live edits.

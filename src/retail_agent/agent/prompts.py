@@ -190,7 +190,10 @@ Rules:
 REPORT_FORMAT_RULES = """\
 - This is a REPORT. Structure: '## Executive summary' (3 bullets), '## Key findings'
   (numbered, each with figures), '## Recommended actions' (prioritised, concrete, owner-agnostic),
-  '## Data notes' (period covered, caveats)."""
+  '## Data notes' (period covered, caveats).
+- Claim growth, decline or momentum only from a comparison in the results (e.g. the
+  previous quarter); without one, describe the period on its own.
+- Name every period with its year (e.g. "Q1 2026 compared with Q4 2025")."""
 
 ANSWER_USER = """\
 Question: {question}
