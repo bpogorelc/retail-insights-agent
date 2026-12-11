@@ -25,7 +25,7 @@ Fixed constraints:
 | Constraint | Consequence for the design |
 |---|---|
 | Data stays in BigQuery (GCP); hosting on AWS | Cross-cloud access with short-lived credentials (workload identity federation). No data is copied to AWS. |
-| Models are Gemini | Called from AWS over HTTPS. In production through Vertex AI (enterprise data terms, regional endpoint, no training on prompts). |
+| Models are Gemini (free tier agreed) | Called from AWS over HTTPS. The prototype runs on the Gemini API free tier, as agreed. For production we recommend the paid tier on Vertex AI, a deliberate departure: on the free tier Google may use prompts and responses to improve its products, which is not acceptable for company sales data even with personal data masked; free-tier quotas (a few hundred requests a day per model) cannot serve a team; and the free tier has no SLA. Same models; switching is a client setting in `llm.py`. |
 | Brand is the only access dimension | One access table: user or group → brands. It is enforced in code, and again in BigQuery. |
 | PII never reaches the model | Masking happens on query results *before* the model, not only on the final answer. |
 | Simple questions 10–30 s, reports 1–2 min, ≤ $1 per question | Two model calls per typical question, small fast models, a per-question budget enforced in code. |
@@ -98,7 +98,7 @@ flowchart LR
 | Entry | CloudFront + WAF → API Gateway WebSocket API | Streaming partial answers (planning, running queries, writing) keeps a 30 s turn bearable. WAF gives rate-based rules and size limits before any compute is spent. |
 | Agent runtime | ECS Fargate service running the LangGraph app; autoscaling on active connections / CPU | Turns last up to 2 minutes and can pause for a delete confirmation. A long-lived container with warm HTTP and BigQuery clients suits that better than Lambda. No cluster to operate. |
 | Conversation state | LangGraph checkpointer in Aurora PostgreSQL (`langgraph-checkpoint-postgres`) | Conversations survive restarts and can be resumed on any task. The delete-confirmation `interrupt()` resumes from the checkpoint. |
-| Saved reports | Aurora PostgreSQL: `reports` + `deletion_audit` tables | Author-only queries (`WHERE author_id = :caller`), transactional hard delete and an audit row in the same transaction. |
+| Saved reports | Aurora PostgreSQL: `reports` + `deletion_audit` tables; each report encrypted with its own data key, kept in a DynamoDB `report_keys` table without backups | Author-only queries (`WHERE author_id = :caller`), hard delete with an audit row. Destroying the key on delete (crypto-shredding) makes the report unrecoverable from backups too, so there is no recovery window (§3). |
 | Golden bucket and glossary | YAML in a Git repository (analyst review by pull request), published to S3. Trio embeddings in pgvector in the same Aurora cluster. CI checks that glossary definitions match the trios' approved SQL. | Approval happens through code review with history. The index is tiny (hundreds of trios), so a separate vector database is not justified. |
 | User memory | DynamoDB, partition key `user_id` | Small per-user documents, single-digit-ms reads on every turn. |
 | Quota counters | DynamoDB atomic counters (or ElastiCache) | All agent tasks share one view of per-minute and per-day model quotas. |
@@ -151,7 +151,7 @@ reached through VPC endpoints.
 | Query results | Memory of the agent task during the turn, then in the conversation checkpoint | No. Personal columns removed, groups under 5 customers suppressed, personal-looking strings masked before the model sees them | The turn, then as long as the checkpoint | The agent; the model receives them in the prompt |
 | Prompts and model responses | Sent to Gemini on Vertex AI over HTTPS | No (only guarded results and scrubbed text) | Not used for training (Vertex AI enterprise terms) | Not stored by this system beyond the trace fields below |
 | Conversations (messages, plan, guarded results) | Aurora PostgreSQL, LangGraph checkpoint tables | No | 30 days after the last message, then purged by a scheduled job | The user's own session only |
-| Saved reports (title, question, text, SQL) | Aurora PostgreSQL, `reports` | No | Until the author deletes them (hard delete). Backups keep them up to 7 days unless crypto-shredding is used (§3). | The author only (`WHERE author_id = :caller`) |
+| Saved reports (title, question, text, SQL) | Aurora PostgreSQL, `reports` | No | Until the author deletes them: hard delete, and the report's key is destroyed, so copies in backups can never be read (§3) | The author only (`WHERE author_id = :caller`) |
 | Deletion audit | Aurora PostgreSQL, `deletion_audit` | No: user id, report ids, count and time; no report content | As long as audit records are kept by policy (e.g. 1 year) | Administrators |
 | User preferences ("memory") | DynamoDB, one item per user | No. Screened on save and capped in number | Until the user removes them (`/forget`) or leaves the company | That user's turns only |
 | Brand access table | DynamoDB, filled from identity-provider groups | User ids and brands only | While the user is active | The agent (read); identity administrators (write) |
@@ -235,11 +235,28 @@ That is more than two orders of magnitude under the $1 ceiling. The ceiling is s
 
 ### Data protection on delete
 
-Aurora point-in-time-recovery backups keep a deleted report until the
-retention window expires (configured to the minimum the business accepts,
-e.g. 7 days). If deleted reports must be unrecoverable immediately, store each
-report's content encrypted with a per-report data key and destroy the key on
-delete (crypto-shredding).
+Report deletion is a hard delete with no recovery window (confirmed
+requirement). Deleting the database row is not enough on its own: Aurora
+point-in-time-recovery backups and snapshots would still hold the report for
+their retention period. Reports are therefore **crypto-shredded**:
+
+- Each report's title, question, text and SQL are encrypted (AES-256-GCM) with
+  a data key of its own, generated by AWS KMS under a customer-managed key.
+- The wrapped data key is stored **outside Aurora**, in a DynamoDB
+  `report_keys` table with point-in-time recovery and backups switched off.
+- Delete removes the key item first, then the Aurora row, and writes the
+  audit row. Once the key is gone, the ciphertext left in any backup, snapshot
+  or replica can never be decrypted, so the report is unrecoverable at once.
+  If the Aurora step fails, the row is already unreadable and a cleanup job
+  removes it.
+- No other store keeps a report's text: traces record only the report id for
+  a turn that produced or saved a report (the prototype does the same).
+- Listing reports decrypts their titles: one KMS call per report (at most 100
+  listed), cached for the request.
+
+The one remaining copy is the conversation itself: the checkpoint keeps the
+messages, including the report text, as context for follow-up questions, and
+is purged 30 days after the last message (§2.4).
 
 ## 4. Quality loop
 

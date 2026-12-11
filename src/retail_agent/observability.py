@@ -34,6 +34,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import re
 import statistics
 import uuid
 from collections import Counter
@@ -112,6 +113,21 @@ def _scrub_all(value):
 
 
 CONVERSATION_MESSAGES = 8  # recent messages kept in a trace, this turn included
+_SAVED_REPORT = re.compile(r"_Saved as report #(\d+)\._")
+
+
+def _report_placeholder(report_id) -> str:
+    return f"(saved as report #{report_id}; its text is kept only in the saved-reports library)"
+
+
+def _without_report_text(messages: list[dict]) -> list[dict]:
+    """Report deletion is a hard delete, so no trace may keep a report's text:
+    an assistant message that produced a saved report is replaced by its id."""
+    out = []
+    for m in messages:
+        hit = _SAVED_REPORT.search(m.get("content") or "") if m.get("role") == "assistant" else None
+        out.append({**m, "content": _report_placeholder(hit.group(1))} if hit else m)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -191,9 +207,14 @@ def build_trace(result: dict, *, trace_id: str, user_id: str, thread_id: str, qu
         # The message correspondence, for deep dives: what was said, how the model read it, what it answered.
         "answer": answer,
         "plan": _scrub_all({k: v for k, v in plan.items() if k != "queries"}),
-        "conversation": _scrub_all(list(result.get("history") or [])[-CONVERSATION_MESSAGES:]),
+        "conversation": _without_report_text(_scrub_all(list(result.get("history") or [])[-CONVERSATION_MESSAGES:])),
         "exchanges": recorded_exchanges(),
     }
+    rid = result.get("saved_report_id")
+    if rid:
+        # The report's text lives only in the library, where deletion is final.
+        record["answer"] = record["answer_preview"] = _report_placeholder(rid)
+        record["exchanges"] = [{**x, "output": _report_placeholder(rid)} for x in record["exchanges"]]
     return record
 
 

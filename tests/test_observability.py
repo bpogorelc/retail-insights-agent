@@ -144,3 +144,24 @@ def test_prompts_are_recorded_only_when_switched_on():
         ex = trace_of({})["exchanges"]
     assert len(ex) == 1 and ex[0]["model"] == "m" and "jane@corp.com" not in ex[0]["prompt"]
     record_exchange(model="m", system="s", prompt="p", output="o")    # outside a turn: ignored
+
+
+def test_trace_never_keeps_the_text_of_a_saved_report():
+    # Deletion is a hard delete, so the report's text may live only in the library.
+    report = "Q1 revenue rose 12% to $1,234,567.\n\n_Saved as report #7._"
+    result = {
+        "answer": report,
+        "saved_report_id": 7,
+        "history": [
+            {"role": "user", "content": "write a Q1 report"},
+            {"role": "assistant", "content": "Earlier: _Saved as report #3._ details"},
+            {"role": "assistant", "content": report},
+        ],
+    }
+    with record_exchanges():
+        record_exchange(model="gemini", system=None, prompt="prompt", output=report)
+        trace = trace_of(result)
+    dumped = str(trace)
+    assert "1,234,567" not in dumped and "details" not in dumped
+    assert "report #7" in trace["answer"] and trace["saved_report_id"] == 7
+    assert trace["conversation"][0]["content"] == "write a Q1 report"

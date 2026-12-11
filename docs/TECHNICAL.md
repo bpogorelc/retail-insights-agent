@@ -208,7 +208,8 @@ Live:
 **Production.**
 
 - Aurora PostgreSQL: a transactional delete plus an audit row.
-- PITR backups keep deleted data until retention expires. Use crypto-shredding if deletion must be immediate (ARCHITECTURE §3).
+- No recovery window, backups included: each report is encrypted with its own KMS data key, kept outside the database, and the key is destroyed on delete (crypto-shredding, ARCHITECTURE §3).
+- Traces never hold a report's text, only its id (the prototype does the same).
 
 ---
 
@@ -568,4 +569,4 @@ Cost is computed from real token counts and bytes scanned. It is shown after eac
 - **The glossary is loaded at start-up.** Unlike the persona, which is re-read on every turn, a glossary change needs a restart. That is intended, because definitions change through reviewed pull requests, not live edits.
 - **Single-process state.** Checkpoints are in memory, and reports, memory, quota and traces are local files; restarting the CLI ends open conversations. ARCHITECTURE §5 lists the production stores.
 - **Free-tier model quotas.** The prototype is tuned to free-tier limits: client-side rate limiting, Gemma for offline judging. Under load it waits or degrades instead of failing, but throughput is low by design.
-- **Hard delete and backups.** In production, backups keep deleted reports until the retention window expires unless crypto-shredding is used.
+- **Report text in the conversation.** Deleting a report removes it from the library, and in production from backups too (crypto-shredding). The conversation in which it was written still holds the text as context until the conversation is purged (30 days after its last message). A turn that only saved an earlier answer ("save that") also leaves that answer in the earlier turn's trace.

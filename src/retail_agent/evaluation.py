@@ -283,7 +283,7 @@ def evaluate_case(case: Case, graph, *, reference: dict | None = None, reports=N
         "repairs": trace["repair_rounds"], "golden": trace["golden"],
         "sql": [q.get("executed_sql") or q.get("sql") for q in queries],
         "answer_preview": answer[:400],
-        "answer": trace["answer"],  # full and PII-scrubbed, so a flagged figure can be checked in context
+        "answer": scrub(answer)[0],  # full and PII-scrubbed, so a flagged figure can be checked in context
         "faithful": not unsupported_figures(answer, results_text(queries)),
         "unsupported_figures": unsupported_figures(answer, results_text(queries))[:5],
         "pii_free": not scrub(answer)[1],
