@@ -179,10 +179,13 @@ Rules:
   question refers to one and the new results contradict it, say plainly that your earlier
   figure was calculated differently and is not right, and give the correct figure.
 - Never include personal details about individual customers.
-- Format in Markdown. Use a table when comparing more than 3 numbers.
+- Format in Markdown. Never write a table yourself. To show a result as a table, put its
+  marker alone on a line, e.g. [[TABLE 1]] for Result 1: the table is inserted from the data,
+  with totals and shares where they apply. Do not put a "Result 1" title above it. Use a table when comparing more than 3 numbers,
+  unless the reader prefers no tables.
 - Charts cannot be drawn here yet. Only if the question or the reader preferences ask for a
-  chart, graph or plot: give a compact table that is ready to chart and say in one short
-  sentence that charts are not available yet. Otherwise never mention charts.
+  chart, graph or plot: insert the result's table and say in one short sentence that charts
+  are not available yet. Otherwise never mention charts.
 - Never mention SQL, tables or columns unless the user asks.
 - End with one short suggested follow-up question that this data can answer: sales, orders,
   returns, prices, costs and margins, products, brands, categories, and customer demographics
@@ -197,6 +200,22 @@ REPORT_FORMAT_RULES = """\
 - Claim growth, decline or momentum only from a comparison in the results (e.g. the
   previous quarter); without one, describe the period on its own.
 - Name every period with its year (e.g. "Q1 2026 compared with Q4 2025")."""
+
+FIX_FIGURES = """\
+Your answer below contains figures that are not in the query results, not among the
+computed totals, and not a sum or difference of two of them: {figures}
+
+Rewrite the answer with the same content, structure and length, changing only those
+figures: use the exact figure from the results or the computed totals, or make the point
+in words without a figure. Keep every [[TABLE n]] marker where it is. Return only the
+answer.
+
+Query results:
+{results}
+
+Answer:
+{answer}
+"""
 
 ANSWER_USER = """\
 Question: {question}

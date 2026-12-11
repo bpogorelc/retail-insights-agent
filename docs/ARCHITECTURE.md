@@ -127,7 +127,7 @@ flowchart LR
    Then a BigQuery dry run (cost check), then execution with a bytes-billed cap.
 5. **Result guard.** Drops PII columns, suppresses groups under 5 customers and masks PII-looking strings. **Only this output reaches the model.**
 6. **Repair** (only if needed). One model call fixes all failing or empty queries at once. At most 2 rounds, and none once the per-question budget is spent.
-7. **Answer.** One model call with the persona, the user's preferences and the approved report structure.
+7. **Answer.** One model call with the persona, the user's preferences and the approved report structure. The model writes the narrative; result tables, totals and shares are filled in by code from the guarded rows. Every large figure in the text is checked against the results, and an unsupported one gets one correction call.
 8. **Finalize.** PII scrub of the text, history update, auto-save if it was a report. The trace is emitted with node timings, model calls, cost, queries and safety events.
 
 ### 2.3 Deletion flow (high-stakes action)

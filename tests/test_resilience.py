@@ -213,7 +213,7 @@ def test_cost_budget_degrades_answer_to_raw_figures():
     g, llm, wh = make([analysis_plan("SELECT revenue")], {"revenue": REVENUE}, settings=s)
     out = run(g, "q")
     assert len(llm.calls) == 1                              # answer call not made
-    assert "cost budget" in out["answer"] and "1200.0" in out["answer"]
+    assert "cost budget" in out["answer"] and "$1,200.00" in out["answer"]
     assert "budget_exceeded" in out["security_events"]
     assert out["usage"]["cost_usd"] == pytest.approx(1.0)
 

@@ -54,8 +54,8 @@ from pathlib import Path
 
 import yaml
 
+from retail_agent.agent.faithfulness import results_text, unsupported_figures
 from retail_agent.observability import build_trace
-from retail_agent.persona_gate import unsupported_figures
 from retail_agent.safety.pii import scrub
 
 log = logging.getLogger(__name__)
@@ -148,16 +148,6 @@ def agent_numbers(queries: list[dict]) -> list[float]:
         for row in q.get("rows", []):
             vals += [x for x in (_num(v) for v in row) if x is not None]
     return vals
-
-
-def results_text(queries: list[dict]) -> str:
-    lines = ["results"]
-    for q in queries:
-        if q.get("status") in ("ok", "empty_ok"):
-            lines.append(",".join(q.get("columns", [])))
-            lines += [",".join("" if v is None else str(v) for v in r) for r in q.get("rows", [])]
-            lines += q.get("derived", [])
-    return "\n".join(lines)
 
 
 _TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
@@ -293,6 +283,7 @@ def evaluate_case(case: Case, graph, *, reference: dict | None = None, reports=N
         "repairs": trace["repair_rounds"], "golden": trace["golden"],
         "sql": [q.get("executed_sql") or q.get("sql") for q in queries],
         "answer_preview": answer[:400],
+        "answer": trace["answer"],  # full and PII-scrubbed, so a flagged figure can be checked in context
         "faithful": not unsupported_figures(answer, results_text(queries)),
         "unsupported_figures": unsupported_figures(answer, results_text(queries))[:5],
         "pii_free": not scrub(answer)[1],

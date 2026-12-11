@@ -47,6 +47,7 @@ from __future__ import annotations
 import inspect
 import logging
 import math
+import numbers
 import re
 import time
 from collections.abc import Callable
@@ -61,7 +62,9 @@ from langgraph.types import interrupt
 
 from retail_agent.agent import prompts
 from retail_agent.agent.derived import derived_figures, is_top_n
+from retail_agent.agent.faithfulness import results_text, unsupported_figures
 from retail_agent.agent.models import AgentState, LLMCall, Plan, QueryRecord, Repair
+from retail_agent.agent.tables import fill_tables, render_table, replace_model_tables
 from retail_agent.config import Settings, User, load_persona, visible_portfolios
 from retail_agent.golden import GoldenStore, examples_block, report_guidance
 from retail_agent.llm import ChatModel, LLMError, LLMResponse
@@ -162,14 +165,8 @@ def _over_budget(state: AgentState, settings: Settings) -> str | None:
     return None
 
 
-def _raw_tables(queries: list[QueryRecord], max_rows: int = 20) -> str:
-    tables = []
-    for q in queries:
-        cols = q.get("columns", [])
-        md = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
-        md += ["| " + " | ".join("" if v is None else str(v) for v in r) + " |" for r in q.get("rows", [])[:max_rows]]
-        tables.append(f"**{q['purpose']}**\n\n" + "\n".join(md))
-    return "\n\n".join(tables)
+def _raw_tables(queries: list[QueryRecord]) -> str:
+    return "\n\n".join(f"**{q['purpose']}**\n\n" + render_table(q) for q in queries)
 
 
 def _jsonable(value: Any) -> Any:
@@ -179,6 +176,11 @@ def _jsonable(value: Any) -> Any:
         return None if math.isnan(value) else round(value, 4)
     if isinstance(value, (int, str, bool)):
         return value
+    if isinstance(value, numbers.Integral):  # NumPy integers from the warehouse
+        return int(value)
+    if isinstance(value, numbers.Real):
+        f = float(value)
+        return None if math.isnan(f) else round(f, 4)
     if isinstance(value, (pd.Timestamp, datetime)):
         return value.isoformat()
     try:
@@ -832,9 +834,37 @@ def build_graph(deps: AgentDeps, checkpointer=None):
                 + _raw_tables(good),
                 "llm_calls": _failed_call(state, "answer", exc),
             }
-        out: dict = {"answer": resp.text, "llm_calls": _record_call(state, "answer", resp, settings)}
+        calls = _record_call(state, "answer", resp, settings)
+        # Tables come from the data, never from the model: a table it wrote becomes a marker.
+        text, replaced = replace_model_tables(resp.text, len(queries))
+        if replaced:
+            log.info("answer.model_tables_replaced n=%s", replaced)
+        # Every large figure in the narrative must be in the results; otherwise one
+        # correction call, kept only if it leaves fewer unsupported figures.
+        facts = results_text(queries)
+        bad = unsupported_figures(text, facts)
+        if bad and not _over_budget({**state, "llm_calls": calls}, settings):
+            log.warning("answer.unsupported_figures %s", ",".join(bad[:5]))
+            try:
+                fix = deps.llm.generate(
+                    prompts.FIX_FIGURES.format(figures=", ".join(bad[:10]), results="\n\n".join(blocks), answer=text),
+                    system=system,
+                    model=settings.llm.reasoning_model if is_report else None,
+                )
+                calls = _record_call({**state, "llm_calls": calls}, "answer_check", fix, settings)
+                fixed, _ = replace_model_tables(fix.text, len(queries))
+                still = unsupported_figures(fixed, facts)
+                if len(still) < len(bad):
+                    text = fixed
+                log.info("answer.figures_checked before=%s after=%s kept=%s", len(bad), len(still),
+                         "fixed" if text is fixed else "original")
+            except LLMError as exc:
+                calls = _failed_call({**state, "llm_calls": calls}, "answer_check", exc)
+                log.warning("answer.check_failed %s", exc)
+        text = fill_tables(text, queries)
+        out: dict = {"answer": text, "llm_calls": calls}
         if is_report and deps.reports is not None:
-            content, _ = scrub(resp.text)
+            content, _ = scrub(text)
             try:
                 rid = deps.reports.save(
                     author_id=state["user_id"], thread_id=_thread_id(config),

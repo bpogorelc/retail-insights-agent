@@ -161,7 +161,7 @@ def test_model_outage_never_raises(fail_at):
     if fail_at == "plan":
         assert "temporarily unavailable" in out["answer"]
     else:  # degrades to showing the raw figures
-        assert "figures I retrieved" in out["answer"] and "1200.0" in out["answer"]
+        assert "figures I retrieved" in out["answer"] and "$1,200.00" in out["answer"]
 
 
 def test_history_carries_across_turns_in_same_thread_only():

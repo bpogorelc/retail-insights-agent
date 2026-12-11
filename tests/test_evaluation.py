@@ -154,7 +154,8 @@ def test_accuracy_case_passes_when_figures_match():
 
 def test_accuracy_case_fails_on_wrong_figures_and_flags_invented_numbers():
     df = pd.DataFrame({"m": ["2026-10"], "rev": [5.0]})
-    g, _, _ = make([analysis_plan("SELECT rev"), "Revenue was $98,765."], {"rev": df})
+    # The answer step's own correction call keeps the figure too, so it reaches the user.
+    g, _, _ = make([analysis_plan("SELECT rev"), "Revenue was $98,765.", "Revenue was $98,765."], {"rev": df})
     rec = evaluate_case(Case(id="a", kind="accuracy", question="q", reference="x"), g, reference=REF)
     assert not rec["passed"] and rec["result_match"] == 0.0
     assert not rec["faithful"] and rec["unsupported_figures"] == ["$98,765"]

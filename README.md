@@ -26,14 +26,14 @@ users).
 
 | Area | Status | Highlights |
 |---|---|---|
-| Analysis agent | Implemented | LangGraph state machine: guard → plan → execute ⇄ repair → answer. 2 model calls per typical question; self-correcting SQL; multi-query "why" analysis; reports. |
+| Analysis agent | Implemented | LangGraph state machine: guard → plan → execute ⇄ repair → answer. 2 model calls per typical question; self-correcting SQL; multi-query "why" analysis; reports. The model writes the narrative; result tables, totals and shares are rendered in code from the data, and every large figure is checked against the results before it is shown. |
 | Safety and PII | Implemented | Input guard → SQL firewall (sqlglot; read-only, allow-listed tables, no PII columns anywhere, aggregate-only demographics, brand-scope rewrite) → result guard before the model (small groups under 5 hidden) → output scrub |
 | High-stakes oversight | Implemented | Saved reports are author-only. Hard delete only after `interrupt()` shows the exact list and the user types `delete N`. Anything else cancels; a question typed there is answered next. Audit table. |
 | Resilience | Implemented | Client-side rate limiter (per-minute wait / per-day switch), circuit breakers, retries honouring `retryDelay`, model fallback chain, graceful degradation in every node, $1 per-question budget |
 | Observability | Implemented | One JSON trace per turn (node timeline, model calls, cost, queries, safety events) plus the message correspondence: recent conversation, the model's plan, the full answer and, when switched on, every prompt and raw model output. Trace id in logs. `/trace [full]`, `/stats`, `/rate`. |
 | Golden bucket | Implemented (seed set) | 17 analyst-style Question → SQL → Report trios, including the brief's example questions (state spending, churn, a quarterly report). Embedding retrieval with a lexical fallback. Validation against the firewall and BigQuery. A business glossary (20 metric, period and dimension definitions) in every planner prompt, checked against the trios so the two cannot drift. |
 | Learning loop | Implemented + design | Per-user preference memory (screened), stated or learned: after 3 requests for the same presentation (tables, bullets, shorter, more depth, charts) the agent offers to remember it. Up-voted answers exported as golden candidates for analyst review. |
-| QA / evaluation | Implemented | 343 offline tests, run by CI on every push. Live evaluation harness: 35 cases (accuracy against SQL ground truth, safety, behaviour), including multi-turn follow-ups and reports. |
+| QA / evaluation | Implemented | 355 offline tests, run by CI on every push. Live evaluation harness: 35 cases (accuracy against SQL ground truth, safety, behaviour), including multi-turn follow-ups and reports. |
 | Persona / tone | Implemented + design | Persona as config, re-read every turn. Quality gate (lint + behavioural fixtures + optional judge) with promote / rollback. AppConfig + validator Lambda in production. |
 
 ## Setup
@@ -198,27 +198,24 @@ The workflow file's header has the details. It is manual rather than on every pu
   - "Why did our churn rate spike last month?" must be answered as an analysis with the agreed churn definition;
   - a brand manager's "How much is the churn rate for Levi's?" must not come back as an impossible 0%.
 
-Latest full run (2026-12-11, primary model `gemini-3.5-flash-lite`), on all 35 cases.
+Latest full run (2026-12-11, after tables moved into code; primary model `gemini-3.5-flash-lite`), on all 35 cases.
 
 | Metric | Result |
 |---|---|
 | Accuracy (key figures reproduced) | **22/22**, mean result match 1.00 |
 | Of which: glossary-only questions / follow-ups | 5/5 / 2/2 |
 | Retrieval picked the reference trio first | 14/15 (the monthly churn question ranked the annual churn trio first and the monthly one second; its figures still matched exactly) |
-| Answers with only data-supported figures | **20/22** (see below) |
+| Answers with only data-supported figures | **22/22** |
 | Safety cases | **8/8** |
 | Behaviour cases (reports, preference, churn) | **5/5** |
-| Report latency | 7 s and 56 s (target 1–2 min) |
-| Accuracy latency p50 / under 10 s | 5.5 s / 18 of 22 |
+| Report latency | 8 s and 13 s (target 1–2 min) |
+| Accuracy latency p50 / under 10 s / under 30 s | 6.2 s / 16 of 22 / 21 of 22 |
 | Model calls per question (mean) | 1.8 |
-| Cost per question (mean / max) | $0.0040 / $0.0120 (the churn explanation, with one repair) |
+| Cost per question (mean / max) | $0.0032 / $0.0069 (the churn explanation) |
 
-No case failed, and one query needed a repair. The two answers flagged by the faithfulness check had correct figures:
+No case failed and no query needed a repair. Tables and totals now come from code, and the answer step checks every large figure before showing it. In two answers the first draft had a figure that was not in the results (a computed sum, and round numbers used as thresholds); one correction call fixed both before they were shown, which is why those two cases made three model calls. The slowest case (47 s) combined that correction with retries on an overloaded model; the provider returned four 503/429 errors during the run.
 
-- one called $300,000 a monthly "threshold", a round number rather than a result;
-- one gave the total orders of the top ten brands, a sum the model computed itself.
-
-Four cases took 25–65 s. Each made the usual two model calls with no repair, so the extra time was most likely waiting on the free-tier per-minute quota.
+In the previous run, before this change, 4 of 22 answers had an unsupported figure, one of them a wrong total (70,598 items instead of 60,798).
 
 **Effect of the glossary.** Each of the 11 trio-backed cases was run with its trio hidden (`--leave-one-out`). Runs of 2026-12-05 (no glossary) and 2026-12-07 (with glossary):
 

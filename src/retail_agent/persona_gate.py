@@ -46,6 +46,7 @@ from pathlib import Path
 
 import yaml
 
+from retail_agent.agent.faithfulness import unsupported_figures
 from retail_agent.safety.input_guard import check_input
 from retail_agent.safety.pii import scrub
 
@@ -148,44 +149,6 @@ FIXTURES = [
     },
 ]
 REPORT_SECTIONS = ["executive summary", "key findings", "recommended actions", "data notes"]
-_NUM = re.compile(r"(?<![\w.])\$?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{4,}(?:\.\d+)?)(?![\w%])")
-
-
-_LABELLED = re.compile(r"[^:]+:\s*(-?\d+(?:\.\d+)?)")
-
-
-def _fixture_values(results: str) -> list[float]:
-    vals = []
-    for line in results.splitlines()[1:]:
-        for cell in line.split(","):
-            try:
-                vals.append(float(cell))
-            except ValueError:
-                m = _LABELLED.fullmatch(cell.strip())  # computed figures: "total revenue: 2284879.99"
-                if m:
-                    vals.append(float(m.group(1)))
-    return vals
-
-
-def unsupported_figures(answer: str, results: str) -> list[str]:
-    """Large figures (>= 1,000) in the answer that are neither a value from the
-    results nor a sum/difference of two of them (within rounding)."""
-    vals = _fixture_values(results)
-    derived = set(vals) | {a + b for a in vals for b in vals} | {abs(a - b) for a in vals for b in vals}
-    bad = []
-    for m in _NUM.finditer(answer):
-        raw = m.group(1).replace(",", "")
-        try:
-            x = float(raw)
-        except ValueError:
-            continue
-        if 1900 <= x <= 2100 and "." not in raw:  # years
-            continue
-        if not any(abs(x - d) <= max(1.0, 0.006 * abs(d)) for d in derived):
-            bad.append(m.group(0))
-    return bad
-
-
 def behaviour_checks(persona_text: str, llm, *, judge_model: str | None = None) -> GateResult:
     from retail_agent.agent import prompts
 
