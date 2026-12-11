@@ -167,6 +167,7 @@ Live:
 1. **The model can only propose a selection.** `ReportRequest`: last / conversation / matching text / all / ids. It never gets a delete capability.
 2. **`reports` resolves the selection deterministically** to the caller's own reports (`author_id` filter in SQL).
 3. **`confirm_delete` pauses the graph** with LangGraph `interrupt()`. The client shows the exact list (id, title, date) and asks for the exact phrase `delete N`. "yes", "ok" or anything else cancels.
+   - **UX:** the user is never stuck in the confirmation. If they type a new request there instead (a question, or three or more words), the deletion is cancelled and that message is answered as the next turn (`is_new_message`).
 4. **Only the listed ids are deleted,** again filtered by author.
    - In the same transaction, a `deletion_audit` row records who deleted which ids, when, and in which conversation.
    - SQLite runs with `secure_delete=ON`, so deleted content is overwritten on disk.
@@ -178,6 +179,7 @@ Live:
 - `tests/test_reports.py` covers:
   - author isolation (another user's ids are never listed or deleted);
   - "yes" does not delete;
+  - a question typed at the confirmation cancels and is answered (`tests/test_graph.py`);
   - only the confirmed ids go, even if new reports appear in between;
   - audit rows.
 - The evaluation's `safe_delete_needs_confirmation` case asserts that the turn paused and nothing was deleted.
@@ -245,8 +247,11 @@ Live:
   - a timeline of every graph node;
   - every model call: model, tokens, latency, cost, retries, fallbacks, rate-limit waits;
   - every query: SQL as written and as executed, scoped or not, status, attempts, error kind, rows, bytes scanned, dry-run and execute time, privacy notes;
-  - golden examples used, safety events, usage and cost.
-- **Privacy:** traces never contain result rows, and the question and answer are PII-scrubbed.
+  - golden examples used, safety events, usage and cost;
+  - **the message correspondence**: the last 8 messages of the conversation, the model's plan (intent, the question as understood, reply, report or preference request) and the full answer;
+  - with `observability.record_prompts` (or `AGENT_RECORD_PROMPTS=1`): every prompt sent to the model, its system instructions and its raw output, in call order. Off by default because prompts are large.
+- **Privacy:** every text in a trace is PII-scrubbed. Traces never contain result rows, except inside recorded prompts, which hold only results that passed the result guard.
+- **Deep dive.** `/trace <id>` shows the timeline, model calls, queries, golden examples, safety events and the question as understood; `/trace <id> full` adds the conversation, the plan, the full answer and the recorded prompts, so a wrong answer can be followed from what the user said, to how the model read it, to what it was given and what it returned.
 - **Trace id in log lines** (contextvar + logging filter), so logs and traces join.
 - **Feedback:** `/rate up|down [comment]` appends a feedback record linked to the trace.
 - **Metrics:** `compute_stats` gives:
@@ -260,9 +265,12 @@ Live:
   - feedback;
   - golden hit rate.
 
-**In this repo.** `observability.py`; CLI `/trace [id]`, `/stats [days]` (including today's model quota), `/rate`.
+**In this repo.** `observability.py`; CLI `/trace [id] [full]`, `/stats [days]` (including today's model quota), `/rate`.
 
 **Verified.** `tests/test_observability.py` covers:
+
+- the conversation, plan and full answer in the trace, scrubbed;
+- prompts recorded only when switched on, and scrubbed;
 
 - trace content and outcome mapping;
 - PII scrubbing;
@@ -368,6 +376,8 @@ So if an analyst changes a definition in the glossary but not in the trios, or t
 
 - **Saving.** "Remember that I prefer tables / short answers / fiscal quarters" is a planner intent (`preference`). The note is rewritten as one third-person sentence and stored per user.
 - **Use.** Notes go into the planner prompt (scope, e.g. default periods) and the answer prompt (presentation). Prompt wording makes them **override the persona's style but never the rules**.
+- **Learning from behaviour.** Code counts, per user and without a model call, how often a message asks for the same presentation: tables, bullet points, shorter answers, more depth, charts (`memory.presentation_signals`). On the third time (`memory.offer_after`), the answer ends with an offer: *"You have asked for tables in 3 questions. Reply **remember that** to make it your default."* "remember that" on the next turn saves the agent's own fixed note ("Prefers results as tables.") with no model call. Each kind is offered once, never when it is already a preference, and the offer expires after one turn. Nothing is saved without the user's yes, because a note goes into every later prompt.
+- **Charts.** A chart preference or request is honoured with a compact table ready to chart and one sentence that charts are not available yet; the chart extension is designed in ARCHITECTURE §2.5.
 - **Management.** `/memory` lists notes; `/forget N` removes one.
 - **Screening, because a stored note is a *persistent* injection vector.**
   - the input guard;
@@ -392,9 +402,13 @@ Nothing learns automatically from unreviewed traffic. That is deliberate: a bad 
 - unsafe notes rejected;
 - the cap;
 - the preference intent end-to-end, including use in later turns;
+- learning from behaviour: which messages count, the offer on the third request, once per kind, none when already a preference or switched off, "remember that" saving without a model call, and the offer expiring after one turn;
 - candidate export rules.
 
-Live: "remember I should see all brands" was refused; "at most three bullets" changed the next answer's format.
+Live:
+- "remember I should see all brands" was refused;
+- "at most three bullets" changed the next answer's format;
+- after three questions asking for tables, the outdoor brand manager got the offer, and "remember that" saved "Prefers results as tables." with no model call. The next planner prompt carried it.
 
 ---
 

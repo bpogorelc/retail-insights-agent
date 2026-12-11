@@ -180,6 +180,9 @@ Rules:
   figure was calculated differently and is not right, and give the correct figure.
 - Never include personal details about individual customers.
 - Format in Markdown. Use a table when comparing more than 3 numbers.
+- Charts cannot be drawn here yet. Only if the question or the reader preferences ask for a
+  chart, graph or plot: give a compact table that is ready to chart and say in one short
+  sentence that charts are not available yet. Otherwise never mention charts.
 - Never mention SQL, tables or columns unless the user asks.
 - End with one short suggested follow-up question that this data can answer: sales, orders,
   returns, prices, costs and margins, products, brands, categories, and customer demographics

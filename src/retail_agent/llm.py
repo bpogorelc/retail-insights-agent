@@ -42,6 +42,7 @@ from pydantic import BaseModel
 from tenacity import RetryCallState, Retrying, retry_if_exception, stop_after_attempt
 
 from retail_agent.config import Settings, get_settings
+from retail_agent.observability import record_exchange
 from retail_agent.resilience import (
     CircuitBreaker,
     ErrorKind,
@@ -139,7 +140,9 @@ class GeminiClient:
         schema: type[T] | None = None,
         model: str | None = None,
     ) -> LLMResponse[T]:
-        return self.router.generate(prompt, system=system, schema=schema, model=model)
+        resp = self.router.generate(prompt, system=system, schema=schema, model=model)
+        record_exchange(model=resp.model, system=system, prompt=prompt, output=resp.text)
+        return resp
 
     def embed(self, texts: list[str] | tuple[str, ...]) -> list[list[float]]:
         """One embedding per text. Rate-limited and circuit-broken like chat

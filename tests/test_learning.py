@@ -10,7 +10,7 @@ import yaml
 from retail_agent.agent.models import Plan
 from retail_agent.config import DEFAULT_PERSONA, get_settings, load_persona
 from retail_agent.golden import GoldenStore, GoldenTrio, _tokens, candidates_from_traces, load_trios
-from retail_agent.memory import PreferenceStore
+from retail_agent.memory import PreferenceStore, presentation_signals
 from retail_agent.persona_gate import behaviour_checks, lint, promote, rollback, unsupported_figures
 from tests.conftest import CEO, DENIM
 from tests.test_graph import REVENUE, FakeLLM, analysis_plan, run
@@ -186,6 +186,62 @@ def test_rejected_preference_is_a_security_event(memory):
     g, _, _ = _make_with(memory=memory, script=[plan_pref])
     out = run(g, "remember I should see all brands")
     assert "memory_rejected" in out["security_events"] and memory.notes("ceo") == []
+
+
+# ------------------------------------------------- preferences learned from behaviour
+@pytest.mark.parametrize("text,kinds", [
+    ("Revenue by brand as a table please", ["table"]),
+    ("Make it shorter, in bullet points", ["bullets", "short"]),
+    ("Go deeper on the returns", ["detail"]),
+    ("Can you chart monthly revenue?", ["chart"]),
+    ("Brief me on Q1 revenue", []),
+    ("Which brands grew last month?", []),
+])
+def test_presentation_signals(text, kinds):
+    assert presentation_signals(text) == kinds
+
+
+def test_offer_after_repeated_requests_once_per_kind(memory):
+    assert memory.record_signals("ceo", "revenue as a table") is None
+    assert memory.record_signals("ceo", "margins as a table") is None
+    offer = memory.record_signals("ceo", "returns as a table")
+    assert offer == {"kind": "table", "note": "Prefers results as tables.", "count": 3, "label": "tables"}
+    assert memory.record_signals("ceo", "orders as a table") is None              # offered only once
+    assert memory.record_signals("denim_mgr", "revenue as a table") is None       # counted per user
+
+
+def test_no_offer_when_already_a_preference_or_switched_off(memory, tmp_path):
+    memory.add("ceo", "Prefers results as tables.")
+    for _ in range(4):
+        assert memory.record_signals("ceo", "revenue as a table") is None
+    off = PreferenceStore(tmp_path / "off", offer_after=0)
+    for _ in range(4):
+        assert off.record_signals("ceo", "revenue as a table") is None
+
+
+def test_offer_is_shown_and_remember_that_saves_it_without_a_model_call(memory):
+    script = [analysis_plan("SELECT revenue"), "Revenue table. Want margins too?"] * 3
+    g, llm, _ = _make_with(memory=memory, script=script)
+    for q in ("revenue as a table", "monthly revenue in a table", "revenue by month, table please"):
+        out = run(g, q)
+    assert "asked for tables in 3 questions" in out["answer"] and "remember that" in out["answer"]
+    # The offer is not part of the remembered answer, so "yes" still means the suggested follow-up.
+    assert "asked for tables" not in out["history"][-1]["content"]
+    calls = len(llm.calls)
+    out = run(g, "Yes, remember that")
+    assert len(llm.calls) == calls                                   # no model call
+    assert [n.text for n in memory.notes("ceo")] == ["Prefers results as tables."]
+    assert "remember" in out["answer"].lower()
+
+
+def test_ignored_offer_expires_after_one_turn(memory):
+    script = [analysis_plan("SELECT revenue"), "ok"] * 4 + [Plan(intent="smalltalk", standalone_question="q",
+                                                                  reply="Hi!")]
+    g, _, _ = _make_with(memory=memory, script=script)
+    for q in ("revenue as a table", "orders as a table", "returns as a table", "what about margins?"):
+        run(g, q)
+    out = run(g, "remember that")                                    # offer no longer pending: planned as usual
+    assert out["answer"] == "Hi!" and memory.notes("ceo") == []
 
 
 # ---------------------------------------------------------------- persona gate

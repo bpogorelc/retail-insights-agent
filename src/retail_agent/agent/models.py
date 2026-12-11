@@ -121,6 +121,9 @@ class AgentState(TypedDict, total=False):
     history: Annotated[list[dict], operator.add]
     # Last data answer in this conversation, so "save that" has something to save.
     last_answer: dict
+    # A preference the agent offered to remember after repeated requests
+    # ({kind, note, count, label}); taken up by "remember that" on the next turn.
+    pending_preference: dict
 
     # Turn-level (reset by the caller at the start of each turn)
     question: str

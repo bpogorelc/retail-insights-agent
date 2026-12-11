@@ -12,6 +12,8 @@ from retail_agent.observability import (
     build_trace,
     compute_stats,
     current_trace_id,
+    record_exchange,
+    record_exchanges,
 )
 from retail_agent.tools.bigquery import QueryError, QueryErrorKind
 from tests.test_graph import REVENUE, analysis_plan, make, run
@@ -121,3 +123,24 @@ def test_log_lines_carry_trace_id():
     finally:
         current_trace_id.reset(token)
     assert rec.trace_id == "abc123"
+
+
+def test_trace_keeps_the_message_correspondence_scrubbed():
+    g, _, _ = make([analysis_plan("SELECT revenue"), "Revenue grew. Ask jane@corp.com for details."],
+                   {"revenue": REVENUE})
+    tr = trace_of(run(g, "revenue? my email is jane@corp.com"))
+    assert tr["answer"].startswith("Revenue grew.") and "jane@corp.com" not in str(tr)
+    assert tr["plan"]["intent"] == "analysis" and "queries" not in tr["plan"]
+    assert [m["role"] for m in tr["conversation"]] == ["user", "assistant"]
+    assert tr["exchanges"] == []                                      # prompts not recorded by default
+
+
+def test_prompts_are_recorded_only_when_switched_on():
+    with record_exchanges(False):
+        record_exchange(model="m", system="s", prompt="p", output="o")
+        assert trace_of({})["exchanges"] == []
+    with record_exchanges(True):
+        record_exchange(model="m", system="rules", prompt="email jane@corp.com", output="{}")
+        ex = trace_of({})["exchanges"]
+    assert len(ex) == 1 and ex[0]["model"] == "m" and "jane@corp.com" not in ex[0]["prompt"]
+    record_exchange(model="m", system="s", prompt="p", output="o")    # outside a turn: ignored

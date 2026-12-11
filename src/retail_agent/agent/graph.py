@@ -232,6 +232,23 @@ def _accepts_suggestion(message: str) -> bool:
     return bool(_ACCEPTS.search(message))
 
 
+_REMEMBER_OFFER = re.compile(
+    r"\W*((yes|yeah|yep|sure|ok|okay|please|do)\W+)*(remember|save)( (it|that|this))?( please)?\W*",
+    re.IGNORECASE,
+)
+
+
+def accepts_preference_offer(message: str) -> bool:
+    """True when the message takes up the agent's offer to remember a preference
+    ("remember that", "yes, remember it")."""
+    return bool(_REMEMBER_OFFER.fullmatch(message.strip()))
+
+
+def preference_offer_text(offer: dict) -> str:
+    return (f"_You have asked for {offer['label']} in {offer['count']} questions. "
+            f"Reply **remember that** to make it your default._")
+
+
 def _format_history(history: list[dict], message: str = "yes") -> str:
     """Recent messages for the planner. The last answer's suggested follow-up is
     taken out of the answer and shown on its own labelled line, and only when the
@@ -347,6 +364,21 @@ def confirmation_phrase(n: int) -> str:
     return f"delete {n}"
 
 
+_PLAIN_CANCEL = re.compile(
+    r"\W*(no|nope|nah|n|cancel|stop|abort|don'?t|do not|never ?mind|not now|wait|keep (them|it)|"
+    r"no,? (thanks|thank you|cancel|don'?t)|oops)\W*", re.IGNORECASE)
+
+
+def is_new_message(reply: str, phrase: str) -> bool:
+    """True when the text typed at a delete confirmation is a new request (e.g. a
+    question) rather than the confirmation phrase or a plain "no". It still
+    cancels the deletion, and is then answered like any other message."""
+    text = (reply or "").strip()
+    if not text or text.lower() == phrase.lower() or _PLAIN_CANCEL.fullmatch(text):
+        return False
+    return text.endswith("?") or len(text.split()) >= 3
+
+
 def _report_table(reports: list[Report]) -> str:
     lines = ["| # | Title | Created (UTC) |", "|---|---|---|"]
     for r in reports:
@@ -410,6 +442,11 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             return "(none)"
 
     def plan(state: AgentState) -> dict:
+        offer = state.get("pending_preference") or {}
+        if offer.get("note") and accepts_preference_offer(state["question"]):
+            # The user takes up the offer made after repeated requests: the note is
+            # the agent's own fixed text, so no model call is needed.
+            return {"plan": {"intent": "preference", "preference": offer["note"]}, "golden": []}
         user = deps.user(state["user_id"])
         matches = []
         if deps.golden is not None:
@@ -831,13 +868,23 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             }
             if rid:
                 answer_text += f"\n\n_Saved as report #{rid}._"
+        # Learning from behaviour: count presentation requests ("as a table", "shorter")
+        # and offer to remember one that keeps coming back.
+        offer = None
+        if deps.memory is not None and state.get("plan", {}).get("intent") not in ("blocked", "preference", "error"):
+            try:
+                offer = deps.memory.record_signals(state["user_id"], question_text)
+            except Exception as exc:  # noqa: BLE001 - learning must never break a turn
+                log.warning("memory.signals_failed %s", exc)
+        out["pending_preference"] = offer or {}
+        shown = answer_text + ("\n\n" + preference_offer_text(offer) if offer else "")
         u = usage(state, settings)
         log.info("turn.usage user=%s tokens=%s cost_usd=%.5f bytes=%s calls=%s", state["user_id"],
                  u["tokens"], u["cost_usd"], u["bytes_scanned"], len(state.get("llm_calls", [])))
         return {
             **out,
             "usage": u,
-            "answer": answer_text,
+            "answer": shown,
             "security_events": events,
             "history": [
                 {"role": "user", "content": question_text},

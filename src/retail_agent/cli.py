@@ -11,6 +11,7 @@ and shown as a friendly message - the session never crashes.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 import time
@@ -35,6 +36,7 @@ from retail_agent.observability import (
     compute_stats,
     current_trace_id,
     new_trace_id,
+    record_exchanges,
 )
 from retail_agent.reports import ReportStore
 from retail_agent.tools.bigquery import BigQueryClient, QueryError
@@ -79,7 +81,7 @@ class ChatSession:
         self.reports = ReportStore(self.settings.state_dir / "reports.db")
         self.traces = TraceStore(self.settings.state_dir / "traces")
         self.memory = PreferenceStore(self.settings.state_dir / "memory", self.settings.memory_max_notes,
-                                      self.settings.memory_max_note_chars)
+                                      self.settings.memory_max_note_chars, self.settings.memory_offer_after)
         self.last_trace: dict | None = None
         self._graph = None
         self.thread_id = self._new_thread()
@@ -93,7 +95,7 @@ class ChatSession:
             "/whoami": (self.cmd_whoami, "Who you are signed in as, and which brands you can see"),
             "/exit": (self.cmd_exit, "Leave the chat"),
             "/sql": (self.cmd_sql, "The database queries behind the last answer"),
-            "/trace": (self.cmd_trace, "How the last answer was produced: steps, time, cost"),
+            "/trace": (self.cmd_trace, "How the last answer was produced: steps, time, cost (/trace full: the messages too)"),
             "/rate": (self.cmd_rate, "Tell us if the last answer helped: /rate up|down [comment]"),
             "/schema": (self.cmd_schema, "What data is available: /schema [table]"),
             "/persona": (self.cmd_persona, "The house style used for answers and reports"),
@@ -218,6 +220,8 @@ class ChatSession:
         console.print(t)
 
     def cmd_trace(self, args: list[str]) -> None:
+        full = "full" in args
+        args = [a for a in args if a != "full"]
         tr = self.traces.get(args[0]) if args else self.last_trace
         if not tr:
             console.print("No trace found." if args else "Nothing to trace yet - ask a question first.")
@@ -261,6 +265,31 @@ class ChatSession:
             console.print(f"[green]golden example used: {g['id']} (similarity {g['score']}, {g['method']})[/]")
         for e in tr.get("security_events", []):
             console.print(f"[yellow]safety: {e}[/]")
+        plan = tr.get("plan") or {}
+        if tr.get("standalone_question"):
+            console.print(f"[dim]understood as:[/] {tr['standalone_question']}")
+        if not full:
+            console.print("[dim]/trace full shows the conversation, the model's plan, the full answer"
+                          " and any recorded prompts.[/]")
+            return
+        # The message correspondence, for deep dives.
+        console.rule("conversation (latest messages)")
+        for m in tr.get("conversation", []):
+            console.print(f"[bold]{m['role']}:[/]")
+            console.print(m["content"], markup=False)
+        if plan:
+            console.rule("model's plan")
+            console.print(json.dumps(plan, ensure_ascii=False, indent=1), markup=False)
+        for i, x in enumerate(tr.get("exchanges", []), 1):
+            console.rule(f"model exchange {i} · {x['model']}")
+            console.print(f"[bold]system[/] ({len(x['system']):,} chars, first 1,500):")
+            console.print(x["system"][:1500], markup=False)
+            console.print("[bold]prompt:[/]")
+            console.print(x["prompt"], markup=False)
+            console.print("[bold]output:[/]")
+            console.print(x["output"], markup=False)
+        if not tr.get("exchanges"):
+            console.print("[dim]Prompts were not recorded (set observability.record_prompts or AGENT_RECORD_PROMPTS=1).[/]")
 
     def cmd_stats(self, args: list[str]) -> None:
         days = int(args[0]) if args and args[0].isdigit() else 7
@@ -356,7 +385,18 @@ class ChatSession:
         self.chat(text)
 
     def chat(self, text: str) -> None:
-        from retail_agent.agent.graph import new_turn_input
+        with record_exchanges(self.settings.record_prompts):
+            new_message = self._chat(text)
+        if new_message:
+            # A question typed at the delete confirmation: the deletion was
+            # cancelled above, and the question is answered as usual.
+            console.print(f"[dim]Now answering: {new_message}[/]")
+            self.chat(new_message)
+
+    def _chat(self, text: str) -> str:
+        """One turn. Returns a message typed at a delete confirmation that is a new
+        request rather than a confirmation or a plain "no", so the caller can answer it."""
+        from retail_agent.agent.graph import is_new_message, new_turn_input
 
         config = {"configurable": {"thread_id": self.thread_id}}
         trace_id = new_trace_id()
@@ -364,6 +404,7 @@ class ChatSession:
         t0, human_wait = time.perf_counter(), 0.0
         result: dict = {}
         error: str | None = None
+        new_message = ""
         try:
             with console.status("[cyan]Analysing...[/]", spinner="dots"):
                 result = self.graph.invoke(new_turn_input(self.user.user_id, text), config)
@@ -372,7 +413,10 @@ class ChatSession:
                 from langgraph.types import Command
 
                 w0 = time.perf_counter()
-                reply = self._ask_confirmation(result["__interrupt__"][0].value)
+                request = result["__interrupt__"][0].value
+                reply = self._ask_confirmation(request)
+                if is_new_message(reply, request.get("phrase", "")):
+                    new_message = reply
                 human_wait += time.perf_counter() - w0
                 with console.status("[cyan]Working...[/]", spinner="dots"):
                     result = self.graph.invoke(Command(resume=reply), config)
@@ -392,6 +436,7 @@ class ChatSession:
         console.print()
         console.print(Markdown(result.get("answer") or "_(no answer)_"))
         console.print(self._footer(result, trace_id))
+        return new_message
 
     @staticmethod
     def _ask_confirmation(request: dict) -> str:

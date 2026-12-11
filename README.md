@@ -28,12 +28,12 @@ users).
 |---|---|---|
 | Analysis agent | Implemented | LangGraph state machine: guard → plan → execute ⇄ repair → answer. 2 model calls per typical question; self-correcting SQL; multi-query "why" analysis; reports. |
 | Safety and PII | Implemented | Input guard → SQL firewall (sqlglot; read-only, allow-listed tables, no PII columns anywhere, aggregate-only demographics, brand-scope rewrite) → result guard before the model (small groups under 5 hidden) → output scrub |
-| High-stakes oversight | Implemented | Saved reports are author-only. Hard delete only after `interrupt()` shows the exact list and the user types `delete N`. Audit table. |
+| High-stakes oversight | Implemented | Saved reports are author-only. Hard delete only after `interrupt()` shows the exact list and the user types `delete N`. Anything else cancels; a question typed there is answered next. Audit table. |
 | Resilience | Implemented | Client-side rate limiter (per-minute wait / per-day switch), circuit breakers, retries honouring `retryDelay`, model fallback chain, graceful degradation in every node, $1 per-question budget |
-| Observability | Implemented | One JSON trace per turn (node timeline, model calls, cost, queries, safety events). Trace id in logs. `/trace`, `/stats`, `/rate`. |
+| Observability | Implemented | One JSON trace per turn (node timeline, model calls, cost, queries, safety events) plus the message correspondence: recent conversation, the model's plan, the full answer and, when switched on, every prompt and raw model output. Trace id in logs. `/trace [full]`, `/stats`, `/rate`. |
 | Golden bucket | Implemented (seed set) | 17 analyst-style Question → SQL → Report trios, including the brief's example questions (state spending, churn, a quarterly report). Embedding retrieval with a lexical fallback. Validation against the firewall and BigQuery. A business glossary (20 metric, period and dimension definitions) in every planner prompt, checked against the trios so the two cannot drift. |
-| Learning loop | Implemented + design | Per-user preference memory (screened). Up-voted answers exported as golden candidates for analyst review. |
-| QA / evaluation | Implemented | 317 offline tests, run by CI on every push. Live evaluation harness: 35 cases (accuracy against SQL ground truth, safety, behaviour), including multi-turn follow-ups and reports. |
+| Learning loop | Implemented + design | Per-user preference memory (screened), stated or learned: after 3 requests for the same presentation (tables, bullets, shorter, more depth, charts) the agent offers to remember it. Up-voted answers exported as golden candidates for analyst review. |
+| QA / evaluation | Implemented | 343 offline tests, run by CI on every push. Live evaluation harness: 35 cases (accuracy against SQL ground truth, safety, behaviour), including multi-turn follow-ups and reports. |
 | Persona / tone | Implemented + design | Persona as config, re-read every turn. Quality gate (lint + behavioural fixtures + optional judge) with promote / rollback. AppConfig + validator Lambda in production. |
 
 ## Setup
@@ -82,7 +82,7 @@ Chat commands:
 | `/schema [table]` | Available data |
 | `/reports` | Your saved reports (open, save or delete them by asking in chat) |
 | `/memory`, `/forget <n>` | Preferences the agent remembers for you ("remember that I prefer tables") |
-| `/trace [id]` | How the last answer was produced: timeline, model calls, queries, cost |
+| `/trace [id] [full]` | How the last answer was produced: timeline, model calls, queries, cost; `full` adds the conversation, the model's plan, the full answer and recorded prompts |
 | `/stats [days]` | Usage, quality, latency and cost metrics, plus today's model quota |
 | `/rate up\|down [comment]` | Feedback on the last answer |
 | `/persona` | The active persona |

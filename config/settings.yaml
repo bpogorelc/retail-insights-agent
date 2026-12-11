@@ -104,6 +104,14 @@ memory:
   # Per-user preferences ("remember that I prefer tables"), injected into prompts.
   max_notes: 10
   max_note_chars: 200
+  # Offer to remember a presentation the user asked for this many times (tables, shorter, charts...).
+  # 0 turns the offers off.
+  offer_after: 3
+
+observability:
+  # Also keep every prompt sent to the model and its raw output in the trace (debugging).
+  # Prompts hold only guarded results (no customer personal data) but are large.
+  record_prompts: false
 
 paths:
   state_dir: var          # reports DB, traces, user memory

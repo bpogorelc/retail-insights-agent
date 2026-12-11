@@ -423,3 +423,27 @@ def test_follow_up_without_a_topic_retrieves_with_the_previous_question():
                         {"role": "assistant", "content": "6.7%."}]
     g.invoke(state, {"configurable": {"thread_id": "t9"}})
     assert golden.queries[-1].startswith("churn rate for Levi's over 10 years")
+
+
+@pytest.mark.parametrize("reply,new", [
+    ("delete 3", False),
+    ("no", False),
+    ("Cancel", False),
+    ("never mind", False),
+    ("", False),
+    ("delete 2", False),
+    ("What was revenue last month?", True),
+    ("show me the top brands instead", True),
+])
+def test_message_typed_at_delete_confirmation(reply, new):
+    from retail_agent.agent.graph import is_new_message
+    assert is_new_message(reply, "delete 3") is new
+
+
+@pytest.mark.parametrize("msg,ok", [
+    ("remember that", True), ("Yes, remember it", True), ("yes please remember that!", True),
+    ("remember that I prefer charts", False), ("yes", False), ("save the report", False),
+])
+def test_accepting_a_preference_offer(msg, ok):
+    from retail_agent.agent.graph import accepts_preference_offer
+    assert accepts_preference_offer(msg) is ok

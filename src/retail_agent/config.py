@@ -96,6 +96,8 @@ class Settings:
     golden_min_lexical_score: float = 0.30
     memory_max_notes: int = 10
     memory_max_note_chars: int = 200
+    memory_offer_after: int = 3
+    record_prompts: bool = False
     raw: dict[str, Any] = field(repr=False, default_factory=dict)
 
 
@@ -156,6 +158,8 @@ def get_settings() -> Settings:
         golden_min_lexical_score=float((cfg.get("golden") or {}).get("min_lexical_score", 0.30)),
         memory_max_notes=int((cfg.get("memory") or {}).get("max_notes", 10)),
         memory_max_note_chars=int((cfg.get("memory") or {}).get("max_note_chars", 200)),
+        memory_offer_after=int((cfg.get("memory") or {}).get("offer_after", 3)),
+        record_prompts=bool(_env("record_prompts", bool((cfg.get("observability") or {}).get("record_prompts", False)))),
         raw=cfg,
     )
 

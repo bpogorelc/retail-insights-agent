@@ -15,6 +15,12 @@ normal message:
 Prompts present notes as preferences that never override the rules, and the
 SQL firewall enforces access regardless of what any prompt says.
 
+Preferences are also learned from behaviour. Code (no model call) counts how
+often a user asks for the same presentation - tables, bullet points, shorter
+answers, more depth, charts. When one kind reaches the threshold, the agent
+offers to remember it; nothing is saved without the user's yes, because a note
+is re-injected into every later prompt.
+
 Production: one row per note in DynamoDB (partition key = user id), with
 the same screening in front.
 """
@@ -42,6 +48,28 @@ _FORBIDDEN = re.compile(
 )
 _SAFE_ID = re.compile(r"[^a-zA-Z0-9_.-]")
 
+# Presentation requests counted per user: kind -> (pattern, note offered, wording for the offer).
+SIGNALS: dict[str, tuple[re.Pattern, str, str]] = {
+    "table": (re.compile(r"\b(as|in|into|with) a table\b|\btabular\b|\btabulate\b|\btable (format|form|view)\b|"
+                         r"\btables?\b", re.IGNORECASE),
+              "Prefers results as tables.", "tables"),
+    "bullets": (re.compile(r"\bbullet(ed)?( points?| list)?\b|\bbullets\b", re.IGNORECASE),
+                "Prefers bullet points.", "bullet points"),
+    "short": (re.compile(r"\b(shorter|more concise|concise(ly)?|briefly|tl;?dr|keep it short|too long|"
+                         r"in short|one (line|sentence)|short answers?)\b", re.IGNORECASE),
+              "Prefers short, concise answers.", "shorter answers"),
+    "detail": (re.compile(r"\b(more detail(s|ed)?|in detail|detailed|go deeper|deeper|in[- ]depth|drill (down|into)|"
+                          r"elaborate|break (it|this|that) down)\b", re.IGNORECASE),
+               "Prefers detailed, in-depth analysis.", "more depth"),
+    "chart": (re.compile(r"\b(charts?|graphs?|plots?|visuali[sz](e|ation)s?)\b", re.IGNORECASE),
+              "Prefers charts where possible.", "charts"),
+}
+
+
+def presentation_signals(text: str) -> list[str]:
+    """Kinds of presentation the message asks for, e.g. ["table", "short"]."""
+    return [kind for kind, (pattern, _, _) in SIGNALS.items() if pattern.search(text)]
+
 
 @dataclass(frozen=True)
 class Note:
@@ -51,9 +79,10 @@ class Note:
 
 
 class PreferenceStore:
-    def __init__(self, directory: Path, max_notes: int = 10, max_chars: int = 200) -> None:
+    def __init__(self, directory: Path, max_notes: int = 10, max_chars: int = 200, offer_after: int = 3) -> None:
         self.dir = directory
         self.max_notes, self.max_chars = max_notes, max_chars
+        self.offer_after = offer_after
         self._lock = threading.Lock()
 
     def _file(self, user_id: str) -> Path:
@@ -121,6 +150,42 @@ class PreferenceStore:
             self._save(user_id, kept)
         log.info("memory.forgotten user=%s id=%s", user_id, note_id)
         return True
+
+    # -- learning from behaviour ---------------------------------------------
+    def _signals_file(self, user_id: str) -> Path:
+        return self.dir / f"{_SAFE_ID.sub('_', user_id)}.signals.json"
+
+    def record_signals(self, user_id: str, message: str) -> dict | None:
+        """Count the presentation requests in a message. Returns an offer
+        {kind, note, count, label} when one kind has just reached the threshold,
+        is not yet a saved preference and was never offered; otherwise None.
+        Each kind is offered at most once."""
+        kinds = presentation_signals(message)
+        if not kinds or self.offer_after <= 0:
+            return None
+        with self._lock:
+            f = self._signals_file(user_id)
+            try:
+                data = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+            except (OSError, json.JSONDecodeError):
+                data = {}
+            counts, offered = data.get("counts", {}), data.get("offered", [])
+            saved = [n["text"] for n in self._load(user_id)]
+            offer = None
+            for kind in kinds:
+                counts[kind] = counts.get(kind, 0) + 1
+                pattern, note, label = SIGNALS[kind]
+                covered = any(pattern.search(t) for t in saved)
+                if offer is None and counts[kind] >= self.offer_after and kind not in offered and not covered:
+                    offer = {"kind": kind, "note": note, "count": counts[kind], "label": label}
+                    offered.append(kind)
+            self.dir.mkdir(parents=True, exist_ok=True)
+            tmp = f.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"counts": counts, "offered": offered}, indent=1), encoding="utf-8")
+            tmp.replace(f)
+        if offer:
+            log.info("memory.offer user=%s kind=%s count=%s", user_id, offer["kind"], offer["count"])
+        return offer
 
     def prompt_block(self, user_id: str) -> str:
         notes = self.notes(user_id)

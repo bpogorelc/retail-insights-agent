@@ -9,9 +9,14 @@ with everything needed to debug or evaluate it without re-running it:
   * every query: purpose, SQL as written and as executed, status, attempts,
     error kind, rows returned, bytes scanned, privacy notes
   * safety events, token/cost usage, end-to-end latency
+  * the message correspondence: the recent conversation, the model's plan
+    (intent, standalone question, reply, report or preference request) and the
+    full answer; with `observability.record_prompts` also every prompt sent to
+    the model and its raw output, in call order
 
-Privacy: traces never contain result rows, and the question and answer are
-PII-scrubbed. User feedback (/rate) is appended to the same files as
+Privacy: traces never contain result rows, and every text in them is
+PII-scrubbed. Recorded prompts contain query results only after the result
+guard, so no customer personal data either. User feedback (/rate) is appended to the same files as
 `feedback` records that reference the trace id - the raw material for the
 evaluation set and the learning loop.
 
@@ -33,6 +38,7 @@ import statistics
 import uuid
 from collections import Counter
 from collections.abc import Iterable
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -55,6 +61,57 @@ class TraceIdFilter(logging.Filter):
 
 def new_trace_id() -> str:
     return uuid.uuid4().hex[:12]
+
+
+# ---------------------------------------------------------------------------
+# prompt recording (opt-in): every model exchange of the current turn
+# ---------------------------------------------------------------------------
+
+_exchanges: contextvars.ContextVar[list | None] = contextvars.ContextVar("exchanges", default=None)
+MAX_EXCHANGE_CHARS = 30_000
+
+
+@contextmanager
+def record_exchanges(enabled: bool = True):
+    """Collect the prompts and raw outputs of every model call made inside the
+    block. Off by default (prompts are large); switched on by
+    `observability.record_prompts` for debugging."""
+    token = _exchanges.set([] if enabled else None)
+    try:
+        yield
+    finally:
+        _exchanges.reset(token)
+
+
+def record_exchange(*, model: str, system: str | None, prompt: str, output: str) -> None:
+    """Called by the model client after each successful call; a no-op unless recording."""
+    buf = _exchanges.get()
+    if buf is None:
+        return
+    buf.append({
+        "model": model,
+        "system": scrub(system or "")[0][:MAX_EXCHANGE_CHARS],
+        "prompt": scrub(prompt)[0][:MAX_EXCHANGE_CHARS],
+        "output": scrub(output or "")[0][:MAX_EXCHANGE_CHARS],
+    })
+
+
+def recorded_exchanges() -> list[dict]:
+    return list(_exchanges.get() or [])
+
+
+def _scrub_all(value):
+    """PII-scrub every string inside a JSON-like value."""
+    if isinstance(value, str):
+        return scrub(value)[0]
+    if isinstance(value, dict):
+        return {k: _scrub_all(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub_all(v) for v in value]
+    return value
+
+
+CONVERSATION_MESSAGES = 8  # recent messages kept in a trace, this turn included
 
 
 # ---------------------------------------------------------------------------
@@ -131,6 +188,11 @@ def build_trace(result: dict, *, trace_id: str, user_id: str, thread_id: str, qu
         "saved_report_id": result.get("saved_report_id"),
         "answer_chars": len(answer),
         "answer_preview": answer[:300],
+        # The message correspondence, for deep dives: what was said, how the model read it, what it answered.
+        "answer": answer,
+        "plan": _scrub_all({k: v for k, v in plan.items() if k != "queries"}),
+        "conversation": _scrub_all(list(result.get("history") or [])[-CONVERSATION_MESSAGES:]),
+        "exchanges": recorded_exchanges(),
     }
     return record
 
