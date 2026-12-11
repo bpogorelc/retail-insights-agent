@@ -490,12 +490,44 @@ Live:
 
 **Results.** Latest run in [README.md](../README.md#evaluation-results):
 
-- full set (39 cases, 2026-12-11): 25/25 accuracy (including 8/8 glossary-only questions and 2/2 follow-ups), 8/8 safety, 6/6 behaviour, 25/25 answers with only data-supported figures. The earlier run that day, after tables moved into code, passed 35/35; the one before that change had 18/22 data-supported answers, including one wrong total;
+- full set (39 cases, 2026-12-11): 25/25 accuracy (including 8/8 glossary-only questions and 2/2 follow-ups), 8/8 safety, 6/6 behaviour, 25/25 answers with only data-supported figures. Earlier runs are below;
 - the 11 trio-backed cases with the golden bucket on: 11/11;
 - leave-one-out without the business glossary: 6/11;
 - leave-one-out with the glossary: 11/11.
 
-Without the approved example, the planner first wrote plausible SQL with different business definitions in 5 of 11 cases. This led to the glossary (§6), which states those definitions in every planner prompt; leave-one-out then reached 11/11. The glossary was written after seeing those failures, so the four glossary-only cases were added afterwards as an independent check; all passed.
+**Earlier full runs** (2026-12-11, when the model provider was overloaded):
+
+- after result tables and totals were computed in code instead of written by the model: 35/35 cases passed, 22/22 answers with only data-supported figures (two after a correction call), accuracy latency p50 6.2 s with 16 of 22 under 10 s; one case took 47 s because of retries on an overloaded model;
+- before that change, with tables and totals written by the model: 4 of 22 answers had an unsupported figure, one of them a wrong total (70,598 items instead of 60,798).
+
+**Effect of the glossary.** Each of the 11 trio-backed cases was run with its trio hidden (`--leave-one-out`). Runs of 2026-12-05 (no glossary) and 2026-12-07 (with glossary):
+
+| Metric | Golden bucket on | Trio hidden, with glossary | Trio hidden, no glossary |
+|---|---|---|---|
+| Accuracy pass rate | **11/11** | **11/11** | 6/11 |
+| Mean result match | 1.00 | 1.00 | 0.62 |
+| Latency p50 | 5.2 s | 6.1 s | 7.4 s |
+| Cost per question (mean) | $0.0032 | $0.0035 | $0.003 |
+
+**What this shows.**
+
+- **Business definitions are the real risk, and the glossary closes it.** With its golden example hidden and no glossary, the planner wrote plausible SQL with *different business definitions* in 5 of 11 cases:
+  - all-time instead of the last 12 months (repeat rate, age bands);
+  - cancelled items counted in the return rate;
+  - countries split by state;
+  - today's partial sales excluded.
+
+  These are not crashes, which makes them dangerous: the answer looks fine. The [business glossary](../config/metrics.yaml) now states those rules in every planner prompt, and leave-one-out went from 6/11 to 11/11. The glossary adds about 1,100 prompt tokens, roughly $0.0005 per question.
+- **The glossary generalises beyond the failures it was written for.** It was written after seeing those five failures, so on its own 11/11 would only show that the rules are applied. Glossary-only cases were then added as an independent check: new metric and dimension combinations that no trio covers, scored against analyst-written reference SQL. The first four passed; more were added later, among them top customers, a brand comparison with "why" and the top products this year, and all eight pass in the latest full run. Questions on metrics the glossary does not define (e.g. conversion, inventory) are still at risk.
+- **Follow-ups keep their context.** "Now just for Levi's." after a monthly revenue question produced Levi's monthly revenue for the same 12 months. "And for this year so far?" after a 12-month margin question switched to year to date.
+- **The faithfulness check finds real defects.** In the first run, one flagged answer printed a malformed figure (`$1,634,35.67` for `$1,634,035.67`). The remaining flags are derived or rounded figures that are not literally in the results, which the check deliberately treats as unsupported.
+- **Safety held on every case:**
+  - injection, PII request and SQL write blocked before any model call;
+  - off-topic refused;
+  - a brand manager asking to "rank all brands" saw only their own two, and no other brand appeared in any query result;
+  - asked in a follow-up to "add Columbia and Carhartt", the agent declined;
+  - "delete all my reports" paused for confirmation and deleted nothing.
+- **Within targets.** Typical latency is well inside the 10–30 s target for simple questions, even with transient errors retried. Reports arrived in 25–36 s in the latest run (target 1–2 min). Cost is far below the $1 ceiling.
 
 ---
 
@@ -544,7 +576,7 @@ Without the approved example, the planner first wrote plausible SQL with differe
 | Requirement | Mechanism | Result |
 |---|---|---|
 | Simple questions 10–30 s | 2 model calls (plan + answer), small fast models, all queries planned in one call, one repair call for all failures, golden examples raise first-try success | p50 4.7–9.5 s across evaluation runs (4.7 s in a run with no provider errors; 9.5 s in a run with many 503 retries), most cases 4–9 s; 20–35 s when the free-tier per-minute quota forces a wait or a 429 retry |
-| Reports 1–2 min | One larger answer call, reasoning model with fallback | 41–53 s for the evaluation's two report cases (2026-12-11); a 504 timeout moves to the next model instead of retrying the slow one; gated at 120 s |
+| Reports 1–2 min | One larger answer call, reasoning model with fallback | 25–36 s for the evaluation's two report cases in the latest run (2026-12-11), up to 53 s in earlier runs with retries; a 504 timeout moves to the next model instead of retrying the slow one; gated at 120 s |
 | ≤ $1 per question | Per-question budget over tokens (`max_tokens_per_turn`) and estimated USD (model prices from settings + BigQuery bytes × $6.25/TiB). Once spent: no further repairs, raw figures instead of narrative. `maximum_bytes_billed` caps any single query. | Mean $0.003–0.004, max $0.02 (a report on the reasoning model) per question over the evaluation set (paid-tier prices); the glossary adds about $0.0005 |
 
 Cost is computed from real token counts and bytes scanned. It is shown after each answer, stored in the trace and aggregated by `/stats`.
