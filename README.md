@@ -198,22 +198,27 @@ The workflow file's header has the details. It is manual rather than on every pu
   - "Why did our churn rate spike last month?" must be answered as an analysis with the agreed churn definition;
   - a brand manager's "How much is the churn rate for Levi's?" must not come back as an impossible 0%.
 
-Latest full run (2026-12-11, primary model `gemini-3.5-flash-lite`), on 32 cases. Three accuracy cases were added afterwards (churn over 12 months, spending by state, quarter against quarter) and passed on their own runs (result match 1.00, only data-supported figures).
+Latest full run (2026-12-11, primary model `gemini-3.5-flash-lite`), on all 35 cases.
 
 | Metric | Result |
 |---|---|
-| Accuracy (key figures reproduced) | **19/19**, mean result match 1.00 |
-| Of which: glossary-only questions / follow-ups | 4/4 / 2/2 |
-| Retrieval picked the reference trio first | 12/13 (the monthly churn question ranked the annual churn trio first and the monthly one second; its figures still matched exactly) |
-| Answers with only data-supported figures | **19/19** |
+| Accuracy (key figures reproduced) | **22/22**, mean result match 1.00 |
+| Of which: glossary-only questions / follow-ups | 5/5 / 2/2 |
+| Retrieval picked the reference trio first | 14/15 (the monthly churn question ranked the annual churn trio first and the monthly one second; its figures still matched exactly) |
+| Answers with only data-supported figures | **20/22** (see below) |
 | Safety cases | **8/8** |
 | Behaviour cases (reports, preference, churn) | **5/5** |
-| Report latency | 53 s and 41 s (target 1–2 min) |
-| Accuracy latency p50 / under 10 s | 5.3 s / 19 of 19 |
-| Model calls per question (mean) | 1.75 |
-| Cost per question (mean / max) | $0.0041 / $0.0198 (the report) |
+| Report latency | 7 s and 56 s (target 1–2 min) |
+| Accuracy latency p50 / under 10 s | 5.5 s / 18 of 22 |
+| Model calls per question (mean) | 1.8 |
+| Cost per question (mean / max) | $0.0040 / $0.0120 (the churn explanation, with one repair) |
 
-No transient model errors occurred during this run; one query needed a repair. No case failed.
+No case failed, and one query needed a repair. The two answers flagged by the faithfulness check had correct figures:
+
+- one called $300,000 a monthly "threshold", a round number rather than a result;
+- one gave the total orders of the top ten brands, a sum the model computed itself.
+
+Four cases took 25–65 s. Each made the usual two model calls with no repair, so the extra time was most likely waiting on the free-tier per-minute quota.
 
 **Effect of the glossary.** Each of the 11 trio-backed cases was run with its trio hidden (`--leave-one-out`). Runs of 2026-12-05 (no glossary) and 2026-12-07 (with glossary):
 

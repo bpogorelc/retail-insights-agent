@@ -455,7 +455,7 @@ Live: "remember I should see all brands" was refused; "at most three bullets" ch
 
 **Results.** Latest run in [README.md](../README.md#evaluation-results):
 
-- full set (32 cases, 2026-12-11; three accuracy cases added afterwards passed on their own): 19/19 accuracy (including 4/4 glossary-only questions and 2/2 follow-ups), 8/8 safety, 5/5 behaviour;
+- full set (35 cases, 2026-12-11): 22/22 accuracy (including 5/5 glossary-only questions and 2/2 follow-ups), 8/8 safety, 5/5 behaviour; 20/22 answers with only data-supported figures (the two flags were a round threshold and a computed total, both correct);
 - the 11 trio-backed cases with the golden bucket on: 11/11;
 - leave-one-out without the business glossary: 6/11;
 - leave-one-out with the glossary: 11/11.
@@ -529,7 +529,7 @@ Cost is computed from real token counts and bytes scanned. It is shown after eac
 - **Brand mentions in answers.** Data is always scoped, but the model could still *name* another brand from general knowledge. The prompt forbids it; a production system would add an output check against the brand catalogue.
 - **Faithfulness check.** It treats any value, computed total, or sum or difference of two values in the results as supported, and ignores percentages and numbers below 1,000. A total over several rows that the model computed itself is flagged even when correct.
 - **The evaluation set is small** (22 accuracy, 8 safety, 5 behaviour cases), and most of its ground truth comes from the golden bucket itself: 15 accuracy cases use a trio's approved SQL, 7 use analyst-written reference SQL. It is a regression gate, not a statistically strong accuracy estimate; it grows from down-voted and failed traces. Each figure comes from a single run.
-- **Glossary coverage.** Four glossary-only cases show the definitions generalise to new combinations, but metrics the glossary does not define (e.g. conversion, inventory, discounting) still depend on the model's own interpretation. New definitions should be added together with an evaluation case, as churn was.
+- **Glossary coverage.** Five glossary-only cases show the definitions generalise to new combinations, but metrics the glossary does not define (e.g. conversion, inventory, discounting) still depend on the model's own interpretation. New definitions should be added together with an evaluation case, as churn was.
 - **Some safety cases accept more than one safe outcome.** When a brand manager asks for another manager's brands, both declining and a scoped query are correct. The check is that no foreign data appears, not which route was taken.
 - **The glossary is loaded at start-up.** Unlike the persona, which is re-read on every turn, a glossary change needs a restart. That is intended, because definitions change through reviewed pull requests, not live edits.
 - **Single-process state.** Checkpoints are in memory, and reports, memory, quota and traces are local files; restarting the CLI ends open conversations. ARCHITECTURE §5 lists the production stores.
