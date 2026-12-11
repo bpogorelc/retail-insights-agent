@@ -198,7 +198,7 @@ goes outside the domain") and its own trace fields.
 | Model calls (plan + answer) | 2 × 2–6 s |
 | BigQuery dry run + execution | 1–3 s per query |
 | **Simple question, total** | **4–9 s** measured for most questions; 20–35 s with a repair round or a free-tier quota wait (10–30 s target) |
-| Report | one longer answer call, on the reasoning model when its quota allows (1–2 min target); 7–56 s in the latest evaluation run; 82 s in an earlier run that included a 504 retry |
+| Report | one longer answer call, on the reasoning model when its quota allows (1–2 min target); 25–36 s on the reasoning model in the latest evaluation run, 8–13 s when it falls back to the primary model; 82 s in an earlier run that included a 504 retry |
 
 Measures that keep it there:
 

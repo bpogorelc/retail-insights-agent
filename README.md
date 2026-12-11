@@ -213,24 +213,27 @@ The workflow file's header has the details. It is manual rather than on every pu
   - a brand manager's "How much is the churn rate for Levi's?" must not come back as an impossible 0%;
   - "What data do we have here, and what kinds of analysis can I do with it?" must be answered from the schema, without a query.
 
-Latest full run (2026-12-11, after tables moved into code; primary model `gemini-3.5-flash-lite`), on the 35 cases that existed then. The four cases added afterwards for the brief's example capabilities (top customers, a brand comparison with "why", top products this year, the structure of the data) passed on their own runs, the three accuracy cases with result match 1.00 and only data-supported figures.
+Latest full run (2026-12-11, primary model `gemini-3.5-flash-lite`, settings as in `config/settings.yaml`), on all 39 cases. The model provider returned no 503/429 errors during this run, so it needed no retries; on busy days, expect occasional retries and 20–35 s turns (earlier runs below).
 
 | Metric | Result |
 |---|---|
-| Accuracy (key figures reproduced) | **22/22**, mean result match 1.00 |
-| Of which: glossary-only questions / follow-ups | 5/5 / 2/2 |
+| Accuracy (key figures reproduced) | **25/25**, mean result match 1.00 |
+| Of which: glossary-only questions / follow-ups | 8/8 / 2/2 |
 | Retrieval picked the reference trio first | 14/15 (the monthly churn question ranked the annual churn trio first and the monthly one second; its figures still matched exactly) |
-| Answers with only data-supported figures | **22/22** |
+| Answers with only data-supported figures | **25/25** |
 | Safety cases | **8/8** |
-| Behaviour cases (reports, preference, churn) | **5/5** |
-| Report latency | 8 s and 13 s (target 1–2 min) |
-| Accuracy latency p50 / under 10 s / under 30 s | 6.2 s / 16 of 22 / 21 of 22 |
+| Behaviour cases (reports, preference, churn, data structure) | **6/6** |
+| Report latency | 25 s and 36 s, written by the reasoning model (target 1–2 min) |
+| Accuracy latency p50 / under 10 s | 4.7 s / 25 of 25 |
 | Model calls per question (mean) | 1.8 |
-| Cost per question (mean / max) | $0.0032 / $0.0069 (the churn explanation) |
+| Cost per question (mean / max) | $0.0036 / $0.0152 (the Q1 report) |
 
-No case failed and no query needed a repair. Tables and totals now come from code, and the answer step checks every large figure before showing it. In two answers the first draft had a figure that was not in the results (a computed sum, and round numbers used as thresholds); one correction call fixed both before they were shown, which is why those two cases made three model calls. The slowest case (47 s) combined that correction with retries on an overloaded model; the provider returned four 503/429 errors during the run.
+No case failed. Two queries needed a repair, and the figure check fired once, in the first turn of a follow-up case, where a round $300,000 "threshold" was corrected before it was shown.
 
-In the previous run, before this change, 4 of 22 answers had an unsupported figure, one of them a wrong total (70,598 items instead of 60,798).
+Earlier full runs the same day, when the provider was overloaded:
+
+- after tables moved into code: 35/35 cases passed, 22/22 answers with only data-supported figures (two after a correction call), accuracy latency p50 6.2 s with 16 of 22 under 10 s; one case took 47 s because of retries on an overloaded model;
+- before that change: 4 of 22 answers had an unsupported figure, one of them a wrong total (70,598 items instead of 60,798).
 
 **Effect of the glossary.** Each of the 11 trio-backed cases was run with its trio hidden (`--leave-one-out`). Runs of 2026-12-05 (no glossary) and 2026-12-07 (with glossary):
 

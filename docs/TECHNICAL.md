@@ -82,7 +82,7 @@ The alternative was Google's Agent Development Kit (ADK). It fits Gemini more na
   - repair: fixing one SQL error at a time;
   - answering from a small, already-computed result.
 
-  The smallest current model does these reliably (22/22 accuracy in the latest full evaluation run) at the lowest latency (most questions in 4–9 s, against a 10–30 s target) and cost (about $0.003 per question at paid prices). It also has the largest free-tier quota (500 requests a day), which matters because a question takes two calls.
+  The smallest current model does these reliably (25/25 accuracy in the latest full evaluation run) at the lowest latency (most questions in 4–9 s, against a 10–30 s target) and cost (about $0.003 per question at paid prices). It also has the largest free-tier quota (500 requests a day), which matters because a question takes two calls.
 - **A different Flash-Lite generation as the fallback** (`gemini-3.1-flash-lite`). It has its own quota and capacity, so when the primary is rate-limited or overloaded (503 errors were common during testing), the fallback is usually still available. A second copy of the same model would fail at the same moment.
 - **Flash for report narratives** (`gemini-3.8-flash`). A report is a longer, more structured piece of writing with prioritised actions, where a stronger model is noticeably better, and the 1–2 minute target leaves room for it. Its free quota is small (20 requests a day), so reports fall back to the primary model once it is spent, rather than failing.
 - **Gemma for offline judging only** (`gemma-4-31b-it`). The evaluation judge and persona-gate checks make many calls. Gemma has a very high free quota, but it is slow (about a minute per call), so it never sits in the chat path.
@@ -489,7 +489,7 @@ Live:
 
 **Results.** Latest run in [README.md](../README.md#evaluation-results):
 
-- full set (35 cases, 2026-12-11, after tables moved into code): 22/22 accuracy (including 5/5 glossary-only questions and 2/2 follow-ups), 8/8 safety, 5/5 behaviour; 22/22 answers with only data-supported figures, two of them after the answer step's correction call (the run before this change had 18/22, including one wrong total). The four cases added afterwards passed on their own runs;
+- full set (39 cases, 2026-12-11): 25/25 accuracy (including 8/8 glossary-only questions and 2/2 follow-ups), 8/8 safety, 6/6 behaviour, 25/25 answers with only data-supported figures. The earlier run that day, after tables moved into code, passed 35/35; the one before that change had 18/22 data-supported answers, including one wrong total;
 - the 11 trio-backed cases with the golden bucket on: 11/11;
 - leave-one-out without the business glossary: 6/11;
 - leave-one-out with the glossary: 11/11.
@@ -542,7 +542,7 @@ Without the approved example, the planner first wrote plausible SQL with differe
 
 | Requirement | Mechanism | Result |
 |---|---|---|
-| Simple questions 10–30 s | 2 model calls (plan + answer), small fast models, all queries planned in one call, one repair call for all failures, golden examples raise first-try success | p50 5.2–8.3 s across evaluation runs (the 8.3 s run absorbed several 503/429 retries), most cases 4–9 s; 20–35 s when the free-tier per-minute quota forces a wait or a 429 retry |
+| Simple questions 10–30 s | 2 model calls (plan + answer), small fast models, all queries planned in one call, one repair call for all failures, golden examples raise first-try success | p50 4.7–9.5 s across evaluation runs (4.7 s in a run with no provider errors; 9.5 s in a run with many 503 retries), most cases 4–9 s; 20–35 s when the free-tier per-minute quota forces a wait or a 429 retry |
 | Reports 1–2 min | One larger answer call, reasoning model with fallback | 41–53 s for the evaluation's two report cases (2026-12-11); a 504 timeout moves to the next model instead of retrying the slow one; gated at 120 s |
 | ≤ $1 per question | Per-question budget over tokens (`max_tokens_per_turn`) and estimated USD (model prices from settings + BigQuery bytes × $6.25/TiB). Once spent: no further repairs, raw figures instead of narrative. `maximum_bytes_billed` caps any single query. | Mean $0.003–0.004, max $0.02 (a report on the reasoning model) per question over the evaluation set (paid-tier prices); the glossary adds about $0.0005 |
 
