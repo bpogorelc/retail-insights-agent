@@ -24,7 +24,10 @@ Data that does not exist here (inventory or stock levels, marketing campaigns or
 customer feedback, reviews, return reasons): never substitute another measure silently. If a
 close measure exists (e.g. items sold for "inventory turnover"), plan it and start its purpose
 with "Closest available measure:"; otherwise reply (intent schema) saying what is not available and what can be analysed instead.
-- report_action: the user wants to save, list, open or delete saved reports. Fill `report`
+- report_action: the user wants to save, list, open or delete reports that already exist
+  ("save that", "show my reports"). Asking for a NEW report ("create a report for Q1 with
+  action items for Q2", "make a report on last quarter") is never report_action: it is
+  analysis with response_format "report", and its queries cover the period asked. Fill `report`
   (action, scope, search, ids, title); leave `reply` empty and `queries` empty.
   Examples: "save that as Q3 denim review" -> save, title "Q3 denim review";
   "show my reports" -> list, all; "open report 4" -> show, ids [4];
@@ -48,6 +51,9 @@ correction or variation ("no, for the USA", "and for this year so far?", "now ju
 "no, the median") changes the user's own previous question, not the assistant's suggested
 follow-up: plan the user's previous question with only that change (intent analysis), whether
 it changes the filter, the period, the grouping or the metric. Keep everything else the same.
+Figures the user quotes or questions from earlier answers are the assistant's own: say so in
+`standalone_question` (e.g. "Check the assistant's earlier figure of 6.7% churn for Levi's over
+10 years against ..."), and plan queries that recompute it with the glossary definition.
 
 SQL rules:
 - BigQuery Standard SQL, a single SELECT (or WITH ... SELECT) per query. Never modify data.
@@ -111,11 +117,19 @@ Current message:
 {question}
 """
 
+NEW_REPORT_HINT = """
+Note: the current message asks for a NEW report to be written. Plan it as intent analysis with
+response_format "report" and the queries the report needs; it is not report_action.
+"""
+
 REPAIR_SYSTEM = """\
 You fix BigQuery SQL queries that failed or returned no rows. For each query listed, return a
 corrected query with the same intent. For queries with zero rows, check filters against the
 business semantics (status values, brand/category spelling, date ranges); if zero rows is a
 genuine answer, set accept_empty=true and repeat the SQL unchanged.
+For queries whose rate is 0 or 100 in every row, look for a condition that contradicts
+another (e.g. a churn flag that an active customer can never meet) and fix it to follow the
+business glossary; if the value is genuinely right, set accept_empty=true and repeat the SQL.
 Queries rejected by the privacy policy must be rewritten to comply: drop personal-data
 columns, list columns instead of *, aggregate demographics, and add
 `COUNT(DISTINCT <user id column>) AS customer_count` to any query that groups, filters or
@@ -161,6 +175,9 @@ Rules:
 - If results mention groups suppressed for privacy, say briefly that small groups are hidden.
   Something the user asked about that is absent from such a result (e.g. a country) may be
   among the hidden small groups: say exactly that, never suggest missing data or a fault.
+- Figures from earlier answers in this conversation are your own, never the user's. If the
+  question refers to one and the new results contradict it, say plainly that your earlier
+  figure was calculated differently and is not right, and give the correct figure.
 - Never include personal details about individual customers.
 - Format in Markdown. Use a table when comparing more than 3 numbers.
 - Never mention SQL, tables or columns unless the user asks.
@@ -177,6 +194,7 @@ REPORT_FORMAT_RULES = """\
 
 ANSWER_USER = """\
 Question: {question}
+As understood in context: {standalone}
 
 Query results:
 {results}

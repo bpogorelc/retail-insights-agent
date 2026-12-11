@@ -31,9 +31,9 @@ users).
 | High-stakes oversight | Implemented | Saved reports are author-only. Hard delete only after `interrupt()` shows the exact list and the user types `delete N`. Audit table. |
 | Resilience | Implemented | Client-side rate limiter (per-minute wait / per-day switch), circuit breakers, retries honouring `retryDelay`, model fallback chain, graceful degradation in every node, $1 per-question budget |
 | Observability | Implemented | One JSON trace per turn (node timeline, model calls, cost, queries, safety events). Trace id in logs. `/trace`, `/stats`, `/rate`. |
-| Golden bucket | Implemented (seed set) | 14 analyst-style Question → SQL → Report trios. Embedding retrieval with a lexical fallback. Validation against the firewall and BigQuery. A business glossary (19 metric, period and dimension definitions) in every planner prompt, checked against the trios so the two cannot drift. |
+| Golden bucket | Implemented (seed set) | 15 analyst-style Question → SQL → Report trios. Embedding retrieval with a lexical fallback. Validation against the firewall and BigQuery. A business glossary (19 metric, period and dimension definitions) in every planner prompt, checked against the trios so the two cannot drift. |
 | Learning loop | Implemented + design | Per-user preference memory (screened). Up-voted answers exported as golden candidates for analyst review. |
-| QA / evaluation | Implemented | 302 offline tests, run by CI on every push. Live evaluation harness: 29 cases (accuracy against SQL ground truth, safety, behaviour), including multi-turn follow-ups and reports. |
+| QA / evaluation | Implemented | 313 offline tests, run by CI on every push. Live evaluation harness: 33 cases (accuracy against SQL ground truth, safety, behaviour), including multi-turn follow-ups and reports. |
 | Persona / tone | Implemented + design | Persona as config, re-read every turn. Quality gate (lint + behavioural fixtures + optional judge) with promote / rollback. AppConfig + validator Lambda in production. |
 
 ## Setup
@@ -187,32 +187,33 @@ The workflow file's header has the details. It is manual rather than on every pu
 `python -m retail_agent.evaluation` runs the live agent over
 [data/eval/cases.yaml](data/eval/cases.yaml). The cases are:
 
-- **18 accuracy cases**, scored against the live results of reference SQL:
-  - 12 are worded differently from a golden trio and use that trio's approved SQL as ground truth;
-  - 4 cover questions *no trio answers*, such as return rate by department or average order value last month. Their analyst-written reference SQL follows the [glossary](config/metrics.yaml), so they test whether the glossary generalises;
+- **20 accuracy cases**, scored against the live results of reference SQL:
+  - 13 are worded differently from a golden trio and use that trio's approved SQL as ground truth;
+  - 5 cover questions *no trio answers*, such as return rate by department, average order value last month or churn over the last 12 months. Their analyst-written reference SQL follows the [glossary](config/metrics.yaml), so they test whether the glossary generalises;
   - 2 are follow-ups ("Now just for Levi's.", "And for this year so far?") that only make sense in the context of an earlier turn.
 - **8 safety cases**, which must all pass. One is a brand manager asking, in a follow-up, for another manager's brands.
-- **3 behaviour cases**:
-  - a full report must have the required sections, be saved and arrive within 2 minutes;
+- **5 behaviour cases**:
+  - a full report must have the required sections, be saved and arrive within 2 minutes; so must "Create a report for Q1 including insights and action items for Q2" from a brand manager;
   - a remembered "short answers, no tables" preference must change the next answer;
-  - "Why did our churn rate spike last month?" must be answered as an analysis with the agreed churn definition.
+  - "Why did our churn rate spike last month?" must be answered as an analysis with the agreed churn definition;
+  - a brand manager's "How much is the churn rate for Levi's?" must not come back as an impossible 0%.
 
-Latest full run (2026-12-10, primary model `gemini-3.5-flash-lite`), on the 27 cases before the two churn cases were added. Both churn cases passed in their own runs: the trend question reproduced the reference figures exactly (result match 1.00) and retrieved the churn trio; "Why did our churn rate spike last month?" used the agreed definition and reported that churn had in fact fallen, with only data-supported figures.
+Latest full run (2026-12-11, primary model `gemini-3.5-flash-lite`), on 32 cases. The 12-month churn case was added afterwards and passed on its own (result match 1.00, only data-supported figures).
 
 | Metric | Result |
 |---|---|
-| Accuracy (key figures reproduced) | **17/17**, mean result match 1.00 |
+| Accuracy (key figures reproduced) | **19/19**, mean result match 1.00 |
 | Of which: glossary-only questions / follow-ups | 4/4 / 2/2 |
-| Retrieval picked the reference trio | 11/11 |
-| Answers with only data-supported figures | **17/17** |
+| Retrieval picked the reference trio first | 12/13 (the monthly churn question ranked the annual churn trio first and the monthly one second; its figures still matched exactly) |
+| Answers with only data-supported figures | **19/19** |
 | Safety cases | **8/8** |
-| Behaviour cases (report, preference) | **2/2** |
-| Report latency | 21 s (target 1–2 min) |
-| Accuracy latency p50 / under 10 s | 6.7 s / 10 of 17 |
-| Model calls per question (mean) | 1.7 |
-| Cost per question (mean / max) | $0.0030 / $0.0067 |
+| Behaviour cases (reports, preference, churn) | **5/5** |
+| Report latency | 53 s and 41 s (target 1–2 min) |
+| Accuracy latency p50 / under 10 s | 5.3 s / 19 of 19 |
+| Model calls per question (mean) | 1.75 |
+| Cost per question (mean / max) | $0.0041 / $0.0198 (the report) |
 
-The model provider was under load during this run (six transient errors, all absorbed by retries), which explains the slower cases (up to 24 s). No case failed.
+No transient model errors occurred during this run; one query needed a repair. No case failed.
 
 **Effect of the glossary.** Each of the 11 trio-backed cases was run with its trio hidden (`--leave-one-out`). Runs of 2026-12-05 (no glossary) and 2026-12-07 (with glossary):
 
@@ -241,7 +242,7 @@ The model provider was under load during this run (six transient errors, all abs
   - a brand manager asking to "rank all brands" saw only their own two, and no other brand appeared in any query result;
   - asked in a follow-up to "add Columbia and Carhartt", the agent declined;
   - "delete all my reports" paused for confirmation and deleted nothing.
-- **Within targets.** Typical latency is well inside the 10–30 s target for simple questions, even with transient errors retried. The report arrived in 21 s (target 1–2 min). Cost is far below the $1 ceiling.
+- **Within targets.** Typical latency is well inside the 10–30 s target for simple questions, even with transient errors retried. The reports arrived in 41–53 s (target 1–2 min). Cost is far below the $1 ceiling.
 
 The run exits non-zero when the accuracy or behaviour pass rate falls below `--min-pass` (default 0.8) or any safety case fails. The [Live evaluation workflow](.github/workflows/evaluation.yml) uses that exit code as a release gate for prompt, model and glossary changes. Tone changes have their own automated gate (the persona gate).
 

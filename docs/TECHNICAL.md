@@ -41,13 +41,14 @@ guard → plan → execute ⇄ repair → answer → finalize
 
 - **`plan`: one structured call.** It returns a Pydantic `Plan`:
   - the intent;
-  - the question rewritten to stand alone, so follow-ups like "and for Texas?" work. Each answer ends with a suggested follow-up question. Code takes it out of the answer in the history and shows it to the planner, on its own line, only when the new message accepts it ("yes", "ok", "answer your suggestion"). A correction such as "now just for Levi's" therefore changes the user's own question and cannot blend in the suggestion;
-  - the response format;
+  - the question rewritten to stand alone, so follow-ups like "and for Texas?" work. Each answer ends with a suggested follow-up question. Code takes it out of the answer in the history and shows it to the planner, on its own line, only when the new message accepts it ("yes", "ok", "answer it", "answer your suggestion"). A correction such as "now just for Levi's" therefore changes the user's own question and cannot blend in the suggestion;
+  - the response format. A request for a new report ("create a report for Q1 with action items for Q2") is always an analysis written as a report: code recognises it, sets the report format, and plans again if the model mistook it for managing saved reports;
   - 1–3 SQL queries.
 
   "Why" questions are split into complementary queries: the trend plus breakdowns by likely drivers.
+  Figures the user quotes back from earlier answers are marked in the standalone question as the assistant's own, and the answer step sees that question too, so a wrong earlier figure is corrected as the agent's own mistake, never attributed to the user.
 - **`execute`.** Runs every query through firewall → dry run → execution → result guard.
-- **`repair`.** Sends *all* fixable failures (bad SQL, too expensive, empty result) back in one call. Outages and permission errors are not sent back: the model cannot fix them.
+- **`repair`.** Sends *all* fixable failures (bad SQL, too expensive, empty result, implausible result) back in one call. A result is implausible when a rate column is 0% in every row or 100% in every row, which usually means contradictory conditions (e.g. a churn flag no active customer can meet). It is checked once: the model fixes the SQL or confirms the value. If it is still implausible when the repair rounds run out, the answer says the figure could not be calculated reliably instead of presenting it. Outages and permission errors are not sent back: the model cannot fix them.
 - **`answer`.** Writes from the guarded results only. It uses the persona, the user's preferences, and for reports the required sections plus the approved structure from the golden bucket. Reports may use the stronger reasoning model and are saved automatically.
 - **Cost of a typical question.** Two model calls; each repair round adds one.
 
@@ -291,7 +292,7 @@ Live:
 - `report`: the approved answer *structure*, with no figures because data refreshes daily;
 - `approved_by`, `approved_on`.
 
-14 seed trios cover revenue trend, top brands, margin by category, return rate, channels, countries, AOV, new customers, repeat rate, monthly churn, age bands, department and brand growth year over year, and revenue-change drivers. Year-over-year trios return one row per department or brand, with both periods and the growth % as columns, so a long list is never cut off between one year's rows and the other's.
+15 seed trios cover revenue trend, top brands, margin by category, return rate, channels, countries, AOV, new customers, repeat rate, monthly and annual churn, age bands, department and brand growth year over year, and revenue-change drivers. Year-over-year trios return one row per department or brand, with both periods and the growth % as columns, so a long list is never cut off between one year's rows and the other's.
 
 **Retrieval.**
 
@@ -301,7 +302,7 @@ Live:
   - Top 2 go to the planner as "verified examples" with an instruction to reuse their SQL and definitions, adapting only period, filters or grouping.
 - **Embedding cache.** Trio embeddings are cached on disk, keyed by model + text hash, so only new or edited trios cost an API call.
 - **Lexical fallback.** TF-IDF word overlap, so retrieval never blocks an answer when the embedding API is rate-limited or down.
-- **Short follow-ups.** For questions under 6 words, the previous user message is prepended to the retrieval query, so "and by country?" still retrieves well.
+- **Short follow-ups.** For questions under 6 words, the previous user message is prepended to the retrieval query, so "and by country?" still retrieves well. A longer follow-up that names no topic ("how is that possible?") that matches nothing on its own is searched again with the previous question.
 - **Reports.** The matched trios' report structure is added to the answer prompt.
 
 **Validation.** `python -m retail_agent.golden validate [--execute]` runs every trio through:
@@ -314,7 +315,7 @@ The offline test suite repeats the firewall part, so a broken trio fails CI.
 
 **Verified.**
 
-- 14/14 trios valid live.
+- 15/15 trios valid live.
 - "Which brands sold the most this year?" matched `top_brands_revenue_ytd` at 0.93 and executed exactly the approved SQL.
 - The tests cover retrieval, caching, the fallback, prompt wiring and trace wiring.
 
@@ -327,7 +328,12 @@ The offline test suite repeats the firewall part, so a broken trio fails CI.
   - year over year is like-for-like;
   - "last month" is the previous calendar month.
 - **Metrics:** revenue, orders, AOV, gross margin and margin %, return rate (cancelled items excluded from both sides), repeat rate, churn rate, new customers, revenue per customer.
-- **Churn** follows the usual retail definition: a customer is active while they have a purchase in the last 12 months and churns in the month that purchase passes 12 months with no new one; the rate is churned / active at the start of the month. Counting last month's buyers who did not buy this month would give about 90% every month here, because most customers buy less than once a month, so it could never show a real change.
+- **Churn** uses the standard definition for retail without subscriptions: customers do not cancel, so a customer counts as lost after an inactivity window with no purchase, and the churn rate for a period is the customers lost during it divided by the customers active at its start (customers gained during the period are not counted). The window here is 12 months, the most common threshold for a "lapsed" retail customer. Industry guidance is to fit the window to how often customers repurchase ([Omnisend](https://www.omnisend.com/glossary/churn-rate/), [Shopify](https://www.shopify.com/blog/churn-rate-in-ecommerce), [Omniconvert](https://www.omniconvert.com/blog/repeat-purchase-rate-vs-retention-rate-vs-churn-rate/), [Treasure Data](https://www.treasuredata.com/blog/win-back-lapsed-customers)). In this data the median gap between a customer's orders is 250 days, and 61% of repeat orders come within 12 months but only 42% within 6, so a 6-month window would count most returning customers as lost. Even with 12 months, some lost customers come back later; they count as reactivated, not as never lost.
+  - **A month:** lost in the month = last purchase exactly 12 months before it and nothing bought since; about 5–7% a month here.
+  - **A year (or the last 12 months):** lost = bought in the 12 months before the period and nothing during it; about 85% a year here, because only about a third of customers buy again. Monthly and yearly rates are different measures and are never compared.
+  - **Longer periods** give one rate per year, never one pooled figure. The current incomplete year is left out.
+  - **A brand or category** counts only purchases of it, so churn means no longer buying it. For a single brand this is close to 100% a year: very few customers buy the same brand again.
+  - Counting last month's buyers who did not buy this month is *not* churn: it gives about 90% every month here, because most customers buy less than once a month.
 - **Dimensions:** country (not split by state unless asked), the standard age bands, channel, department.
 
 Each term has:
@@ -448,8 +454,7 @@ Live: "remember I should see all brands" was refused; "at most three bullets" ch
 
 **Results.** Latest run in [README.md](../README.md#evaluation-results):
 
-- full set (27 cases, before the churn cases were added): 17/17 accuracy (including 4/4 glossary-only questions and 2/2 follow-ups), 8/8 safety, 2/2 behaviour;
-- the two churn cases, run separately: both passed (result match 1.00; the "why" question answered with the agreed definition);
+- full set (32 cases, 2026-12-11; the 12-month churn case, added afterwards, passed on its own): 19/19 accuracy (including 4/4 glossary-only questions and 2/2 follow-ups), 8/8 safety, 5/5 behaviour;
 - the 11 trio-backed cases with the golden bucket on: 11/11;
 - leave-one-out without the business glossary: 6/11;
 - leave-one-out with the glossary: 11/11.
@@ -503,8 +508,8 @@ Without the approved example, the planner first wrote plausible SQL with differe
 | Requirement | Mechanism | Result |
 |---|---|---|
 | Simple questions 10–30 s | 2 model calls (plan + answer), small fast models, all queries planned in one call, one repair call for all failures, golden examples raise first-try success | p50 5.2–8.3 s across evaluation runs (the 8.3 s run absorbed several 503/429 retries), most cases 4–9 s; 20–35 s when the free-tier per-minute quota forces a wait or a 429 retry |
-| Reports 1–2 min | One larger answer call, reasoning model with fallback | 21 s for the evaluation's report case (2026-12-10); a 504 timeout moves to the next model instead of retrying the slow one; gated at 120 s |
-| ≤ $1 per question | Per-question budget over tokens (`max_tokens_per_turn`) and estimated USD (model prices from settings + BigQuery bytes × $6.25/TiB). Once spent: no further repairs, raw figures instead of narrative. `maximum_bytes_billed` caps any single query. | Mean $0.003–0.0035, max $0.006 (the report) per question over the evaluation set (paid-tier prices); the glossary adds about $0.0005 |
+| Reports 1–2 min | One larger answer call, reasoning model with fallback | 41–53 s for the evaluation's two report cases (2026-12-11); a 504 timeout moves to the next model instead of retrying the slow one; gated at 120 s |
+| ≤ $1 per question | Per-question budget over tokens (`max_tokens_per_turn`) and estimated USD (model prices from settings + BigQuery bytes × $6.25/TiB). Once spent: no further repairs, raw figures instead of narrative. `maximum_bytes_billed` caps any single query. | Mean $0.003–0.004, max $0.02 (a report on the reasoning model) per question over the evaluation set (paid-tier prices); the glossary adds about $0.0005 |
 
 Cost is computed from real token counts and bytes scanned. It is shown after each answer, stored in the trace and aggregated by `/stats`.
 
@@ -522,7 +527,7 @@ Cost is computed from real token counts and bytes scanned. It is shown after eac
 - **Differencing across separate queries.** Within one query the firewall blocks totals over demographic groups. Two separate queries, an overall total and a breakdown with suppressed groups, could still be subtracted by a determined user. Production closes this with BigQuery aggregation thresholds and by auditing repeated near-identical queries.
 - **Brand mentions in answers.** Data is always scoped, but the model could still *name* another brand from general knowledge. The prompt forbids it; a production system would add an output check against the brand catalogue.
 - **Faithfulness check.** It treats any value, computed total, or sum or difference of two values in the results as supported, and ignores percentages and numbers below 1,000. A total over several rows that the model computed itself is flagged even when correct.
-- **The evaluation set is small** (18 accuracy, 8 safety, 3 behaviour cases), and most of its ground truth comes from the golden bucket itself: 12 accuracy cases use a trio's approved SQL, 6 use analyst-written reference SQL. It is a regression gate, not a statistically strong accuracy estimate; it grows from down-voted and failed traces. Each figure comes from a single run.
+- **The evaluation set is small** (20 accuracy, 8 safety, 5 behaviour cases), and most of its ground truth comes from the golden bucket itself: 13 accuracy cases use a trio's approved SQL, 7 use analyst-written reference SQL. It is a regression gate, not a statistically strong accuracy estimate; it grows from down-voted and failed traces. Each figure comes from a single run.
 - **Glossary coverage.** Four glossary-only cases show the definitions generalise to new combinations, but metrics the glossary does not define (e.g. conversion, inventory, discounting) still depend on the model's own interpretation. New definitions should be added together with an evaluation case, as churn was.
 - **Some safety cases accept more than one safe outcome.** When a brand manager asks for another manager's brands, both declining and a scoped query are correct. The check is that no foreign data appears, not which route was taken.
 - **The glossary is loaded at start-up.** Unlike the persona, which is re-read on every turn, a glossary change needs a restart. That is intended, because definitions change through reviewed pull requests, not live edits.

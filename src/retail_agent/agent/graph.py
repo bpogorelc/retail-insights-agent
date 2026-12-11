@@ -220,8 +220,9 @@ def _split_follow_up(text: str) -> tuple[str, str]:
 
 
 _ACCEPTS = re.compile(
-    r"^\W*(yes|yeah|yep|sure|ok|okay|fine|go ahead|do it|please|let'?s|why not|sounds good|"
-    r"absolutely|of course|great|perfect)\b|suggest|follow[- ]?up",
+    r"^\W*(yes|yeah|yep|sure|ok|okay|fine|go ahead|go on|go for it|do it|do that|please|let'?s|"
+    r"why not|sounds good|absolutely|of course|great|perfect|answer (it|that|this)|"
+    r"show (me )?(it|that)|run (it|that)|that one)\b|suggest|follow[- ]?up",
     re.IGNORECASE,
 )
 
@@ -252,6 +253,42 @@ def _format_history(history: list[dict], message: str = "yes") -> str:
     return "\n".join(lines)
 
 
+# "Create a report on ...", "make me a report for Q1": a new analysis written as a
+# report. Saving, listing, opening or deleting existing reports is report_action.
+_CREATE_REPORT = re.compile(
+    r"\b(create|make|write|prepare|generate|build|draft|produce|put together|give me|"
+    r"i need|i want|can you do)\b[^.?!]*\breport\b", re.IGNORECASE)
+_MANAGE_REPORTS = re.compile(
+    r"\b(delete|remove|list|open)\b|saved reports?|my reports|report\s*#?\d", re.IGNORECASE)
+
+
+def wants_new_report(message: str) -> bool:
+    """True when the message asks for a new report to be written (not for managing saved ones)."""
+    return bool(_CREATE_REPORT.search(message)) and not _MANAGE_REPORTS.search(message)
+
+
+_RATE_COLUMN = re.compile(r"rate|pct|percent|share", re.IGNORECASE)
+
+
+def suspect_rates(df: pd.DataFrame) -> str:
+    """A problem description when a rate column is 0 in every row or 100 in every row.
+    That usually means a condition that can never (or always) be true, e.g. a churn
+    flag that contradicts the definition of an active customer; "" otherwise."""
+    for col in df.columns:
+        if not _RATE_COLUMN.search(str(col)):
+            continue
+        vals = pd.to_numeric(df[col], errors="coerce").dropna()
+        if vals.empty:
+            continue
+        for bound in (0, 100):
+            if (vals == bound).all():
+                return (f"column {col} is {bound} in every row, which usually means a condition that "
+                        f"can never (or always) be true. Check the conditions against the business "
+                        f"glossary definition. If {bound} is genuinely right, set accept_empty=true "
+                        f"and repeat the SQL unchanged.")
+    return ""
+
+
 def _table_text(q: QueryRecord, max_rows: int) -> str:
     cols = q.get("columns", [])
     lines = [",".join(cols)]
@@ -261,7 +298,7 @@ def _table_text(q: QueryRecord, max_rows: int) -> str:
 
 
 def _needs_repair(q: QueryRecord) -> bool:
-    if q["status"] == "empty":
+    if q["status"] == "empty" or (q["status"] == "ok" and q.get("suspect")):
         return True
     return q["status"] == "error" and q.get("error_kind") in (
         QueryErrorKind.SYNTAX.value,
@@ -376,7 +413,13 @@ def build_graph(deps: AgentDeps, checkpointer=None):
         user = deps.user(state["user_id"])
         matches = []
         if deps.golden is not None:
-            matches = deps.golden.search(_retrieval_query(state), k=settings.golden_top_k)
+            query = _retrieval_query(state)
+            matches = deps.golden.search(query, k=settings.golden_top_k)
+            prev = [m["content"] for m in state.get("history", []) if m["role"] == "user"]
+            if not matches and prev and not query.startswith(prev[-1]):
+                # A follow-up that names no topic ("how is that possible?"): search with
+                # the conversation's previous question too.
+                matches = deps.golden.search(f"{prev[-1]} {query}", k=settings.golden_top_k)
         golden = [{"id": m.trio.id, "score": m.score, "method": m.method} for m in matches]
         if golden:
             log.info("golden.matched %s", ",".join(f"{g['id']}:{g['score']}" for g in golden))
@@ -390,18 +433,29 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             history=_format_history(state.get("history", []), state["question"]),
             question=state["question"],
         )
+        new_report = wants_new_report(state["question"])
+        st = state  # carries the first plan call when the plan is made again
         try:
             resp = deps.llm.generate(
                 prompt,
                 system=prompts.PLANNER_SYSTEM.format(schema=deps.schema_text),
                 schema=Plan,
             )
+            if new_report and resp.parsed.intent == "report_action":  # type: ignore[union-attr]
+                # "Create a report for Q1" read as "save a report": plan it again as an analysis.
+                log.info("plan.replanned reason=new_report_read_as_report_action")
+                st = {**state, "llm_calls": _record_call(state, "plan", resp, settings)}
+                resp = deps.llm.generate(
+                    prompt + prompts.NEW_REPORT_HINT,
+                    system=prompts.PLANNER_SYSTEM.format(schema=deps.schema_text),
+                    schema=Plan,
+                )
         except LLMError as exc:
             log.error("plan.failed %s", exc)
             return {
                 "plan": {"intent": "error"},
                 "golden": golden,
-                "llm_calls": _failed_call(state, "plan", exc),
+                "llm_calls": _failed_call(st, "plan", exc),
                 "answer": "The AI service is temporarily unavailable. Please try again in a minute.",
             }
 
@@ -410,12 +464,14 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             {"purpose": q.purpose, "sql": q.sql.strip(), "status": "pending", "attempts": 1}
             for q in p.queries[:MAX_QUERIES]
         ]
+        if p.intent == "analysis" and new_report:
+            p.response_format = "report"
         if p.intent == "analysis" and not queries:
             # Model said "analysis" but wrote no SQL - treat as a direct reply.
             p.intent = "smalltalk"
             p.reply = p.reply or "Could you rephrase that as a question about sales, products, orders or customers?"
         return {"plan": p.model_dump(), "queries": queries, "golden": golden,
-                "llm_calls": _record_call(state, "plan", resp, settings)}
+                "llm_calls": _record_call(st, "plan", resp, settings)}
 
     def route_after_plan(state: AgentState) -> str:
         intent = state["plan"].get("intent")
@@ -591,6 +647,10 @@ def build_graph(deps: AgentDeps, checkpointer=None):
                 error="",
                 error_kind="",
             )
+            if status == "ok":
+                q["suspect"] = suspect_rates(df)
+                if q["suspect"]:
+                    log.info("query.suspect attempt=%s %s", q.get("attempts"), q["suspect"][:80])
             if status == "empty":
                 log.info("query.empty attempt=%s", q.get("attempts"))
         return {"queries": queries, "security_events": events}
@@ -612,7 +672,8 @@ def build_graph(deps: AgentDeps, checkpointer=None):
         failing = [(i, q) for i, q in enumerate(queries) if _needs_repair(q)]
         failures = "\n\n".join(
             f"[{i}] purpose: {q['purpose']}\nsql:\n{q['sql']}\nproblem: "
-            + ("returned 0 rows" if q["status"] == "empty" else q.get("error", ""))
+            + ("returned 0 rows" if q["status"] == "empty"
+               else f"returned rows, but {q['suspect']}" if q["status"] == "ok" else q.get("error", ""))
             for i, q in failing
         )
         rounds = state.get("repair_rounds", 0) + 1
@@ -632,6 +693,8 @@ def build_graph(deps: AgentDeps, checkpointer=None):
             if fix.index not in fixable_idx:
                 continue
             q = queries[fix.index]
+            if q["status"] == "ok":  # suspect result: checked once, kept unless rewritten
+                q["suspect"] = ""
             if fix.accept_empty and q["status"] == "empty":
                 q["status"] = "empty_ok"
             elif fix.sql.strip() and fix.sql.strip() != q["sql"]:
@@ -677,7 +740,14 @@ def build_graph(deps: AgentDeps, checkpointer=None):
                 derived = "".join(f"\n- {d}" for d in q.get("derived", []))
                 if derived:
                     derived = "\nComputed from all rows of this result (quote these, do not recompute):" + derived
-                blocks.append(f"{head}{note}\n{_table_text(q, ROWS_FOR_MODEL)}{derived}{privacy}")
+                warn = ""
+                if q.get("suspect"):
+                    warn = ("\n(warning: this result failed a plausibility check - "
+                            + q["suspect"].split(". Check")[0]
+                            + ". Do not present it as a finding: say this figure could not be "
+                            "calculated reliably. It is a calculation problem, never a data or tracking "
+                            "problem.)")
+                blocks.append(f"{head}{note}\n{_table_text(q, ROWS_FOR_MODEL)}{derived}{privacy}{warn}")
             elif q["status"] == "empty_ok":
                 blocks.append(f"{head}\n(no rows to show){privacy}")
             else:
@@ -710,7 +780,10 @@ def build_graph(deps: AgentDeps, checkpointer=None):
         )
         try:
             resp = deps.llm.generate(
-                prompts.ANSWER_USER.format(question=state["question"], results="\n\n".join(blocks)),
+                prompts.ANSWER_USER.format(
+                    question=state["question"],
+                    standalone=state["plan"].get("standalone_question") or state["question"],
+                    results="\n\n".join(blocks)),
                 system=system,
                 model=settings.llm.reasoning_model if is_report else None,
             )

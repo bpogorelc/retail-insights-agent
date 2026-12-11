@@ -392,9 +392,10 @@
       FROM purchases
     ),
     flagged AS (
-      -- churned: the last purchase passes 12 months during the month, with no new purchase
+      -- churned in the month: the last purchase was exactly 12 months earlier
+      -- (so it turns 12 months old during this month) and nothing was bought since
       SELECT a.month,
-             a.last_purchase < DATE_SUB(DATE_ADD(a.month, INTERVAL 1 MONTH), INTERVAL 12 MONTH)
+             DATE_TRUNC(a.last_purchase, MONTH) = DATE_SUB(a.month, INTERVAL 12 MONTH)
                AND b.user_id IS NULL AS churned
       FROM active a
       LEFT JOIN bought b ON b.month = a.month AND b.user_id = a.user_id
@@ -408,10 +409,50 @@
     ORDER BY month
   report: |
     Last complete month's churn rate against the month before and the six-month
-    trend, with the counts behind it. State the definition in one line (no
-    purchase for 12 months). If the question assumes a spike that the data does
+    trend, with the counts behind it. State the definition in one line (a customer
+    is lost after 12 months without a purchase). If the question assumes a spike that the data does
     not show, say so plainly and neutrally. For "why", follow up with churned
     customers by traffic source or country; label causes beyond the data as
     hypotheses.
   approved_by: analytics-team
   approved_on: 2026-12-10
+
+- id: annual_churn_rate
+  question: What share of customers do we lose each year?
+  paraphrases:
+    - Annual churn rate year by year
+    - How many of last year's customers did not buy again this year
+    - Churn by year for the last few years
+  tags: [customers, churn, retention, annual]
+  sql: |
+    WITH buyers AS (
+      SELECT DISTINCT oi.user_id, EXTRACT(YEAR FROM oi.created_at) AS year
+      FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+      WHERE oi.status NOT IN ('Cancelled', 'Returned')
+        AND EXTRACT(YEAR FROM oi.created_at) >= EXTRACT(YEAR FROM CURRENT_DATE()) - 6
+        AND EXTRACT(YEAR FROM oi.created_at) < EXTRACT(YEAR FROM CURRENT_DATE())
+    ),
+    flagged AS (
+      -- active at the start of a year = bought in the 12 months before it (the year before);
+      -- lost during the year = 12 months pass with no purchase, i.e. nothing bought during it
+      SELECT prev.year + 1 AS year, cur.user_id IS NULL AS churned
+      FROM buyers prev
+      LEFT JOIN buyers cur ON cur.user_id = prev.user_id AND cur.year = prev.year + 1
+      WHERE prev.year + 1 < EXTRACT(YEAR FROM CURRENT_DATE())
+    )
+    SELECT year,
+           COUNT(*) AS active_customers,
+           COUNTIF(churned) AS churned_customers,
+           ROUND(SAFE_DIVIDE(COUNTIF(churned), COUNT(*)) * 100, 2) AS churn_rate_pct
+    FROM flagged
+    GROUP BY year
+    ORDER BY year
+  report: |
+    Annual churn per complete calendar year with the counts behind it; the current
+    year is incomplete and left out. Say in one line that a customer is lost after
+    12 months without a purchase, so the yearly rate counts last year's customers
+    who bought nothing this year; it is far higher than the monthly rate and the two
+    must not be compared. For a brand or category, count only purchases of it, so
+    churn means no longer buying it.
+  approved_by: analytics-team
+  approved_on: 2026-12-11

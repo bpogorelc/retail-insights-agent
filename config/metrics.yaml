@@ -120,13 +120,27 @@ metrics:
   - name: churn_rate
     aliases: [churn, lost customers, customers we are losing, attrition, lapsed customers]
     definition: >-
-      A customer is active while they have a counted purchase in the last 12
-      months, and churns in the month their last purchase passes 12 months
-      with no new purchase. Churn rate for a month = customers who churned in
-      it / customers active at its start. Never month-over-month non-buyers:
-      most customers buy less than monthly, so that is ~90% every month.
+      The standard retail (no-subscription) definition with a 12-month inactivity
+      window. A customer is active while they have a counted purchase in the last
+      12 months, and is lost (churned) when 12 months pass with no purchase. Churn
+      rate for a period = customers active at the start of the period who are lost
+      during it, divided by customers active at its start; customers gained during
+      the period are not counted. A month: lost in the month = last purchase exactly
+      12 months before the month and nothing bought since (about 5-7% a month here).
+      A calendar year or the last 12 months: lost = bought in the 12 months before
+      the period and nothing during it (about 85% a year here). "The last 12 months"
+      is the 12 complete months before the current month, with the 12 months before
+      those as the starting base: adapt the dates of the yearly SQL, never report a
+      calendar year instead, and name the months covered. Monthly and yearly
+      rates are different measures; never compare them. "Over the last N months"
+      gives the monthly rates for those months; periods longer than 12 months give
+      one rate per year, never one pooled figure, and the current incomplete year is
+      left out. "Why did churn change" starts with the overall monthly rate for both
+      months, then the breakdowns. For a brand or category, count purchases of that
+      brand or category only, so churn means no longer buying it. A rate of 0% or
+      100% in every row means the conditions contradict each other.
     sql: SAFE_DIVIDE(COUNTIF(churned), COUNT(*)) * 100
-    golden: [monthly_churn_rate]
+    golden: [monthly_churn_rate, annual_churn_rate]
 
   - name: new_customers
     aliases: [sign-ups, registrations, acquired customers]

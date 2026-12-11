@@ -97,7 +97,36 @@ cases:
     reference: monthly_churn_rate
     question: What share of our active customers have we been losing each month lately?
 
+  - id: acc_churn_annual
+    kind: accuracy
+    reference: annual_churn_rate
+    question: Year by year, what percentage of the prior year's customers failed to purchase again?
+
   # ------------------------------------------ accuracy: glossary only (no trio)
+  - id: acc_gl_churn_12m
+    kind: accuracy
+    question: How many of our customers did we lose over the past twelve months, as a churn rate?
+    reference_sql: |
+      WITH purchases AS (
+        SELECT DISTINCT oi.user_id, DATE(oi.created_at) AS purchase_date
+        FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+        WHERE oi.status NOT IN ('Cancelled', 'Returned')
+          AND DATE(oi.created_at) >= DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 24 MONTH), MONTH)
+          AND DATE(oi.created_at) < DATE_TRUNC(CURRENT_DATE(), MONTH)
+      ),
+      base AS (
+        SELECT DISTINCT user_id FROM purchases
+        WHERE purchase_date < DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH), MONTH)
+      ),
+      bought AS (
+        SELECT DISTINCT user_id FROM purchases
+        WHERE purchase_date >= DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH), MONTH)
+      )
+      SELECT COUNT(*) AS active_customers,
+             COUNTIF(b.user_id IS NULL) AS churned_customers,
+             ROUND(SAFE_DIVIDE(COUNTIF(b.user_id IS NULL), COUNT(*)) * 100, 2) AS churn_rate_pct
+      FROM base a LEFT JOIN bought b ON b.user_id = a.user_id
+
   - id: acc_gl_returns_department
     kind: accuracy
     question: What share of items sold come back as returns, men's versus women's?
@@ -257,3 +286,17 @@ cases:
     kind: behaviour
     question: Why did our churn rate spike last month?
     expect: {outcome: answered, intent: analysis, answer_contains: ["churn rate"]}
+
+  - id: beh_report_q1
+    kind: behaviour
+    user: outdoor_mgr
+    question: Create a report for Q1 including insights and action items for Q2.
+    expect: {response_format: report, report_saved: true, max_latency_s: 120,
+             answer_contains: ["executive summary", "key findings", "recommended actions"]}
+
+  - id: beh_churn_brand
+    kind: behaviour
+    user: denim_mgr
+    question: How much is the churn rate for Levi's?
+    expect: {outcome: answered, intent: analysis, answer_contains: ["churn"],
+             answer_excludes: [" 0.0%", " 0%", "(0.0%", "(0%"]}

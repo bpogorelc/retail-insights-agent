@@ -92,6 +92,7 @@ class QueryRecord(TypedDict, total=False):
     attempts: int
     dry_run_ms: int       # warehouse timings of the last attempt
     execute_ms: int
+    suspect: str          # why an ok result looks impossible (rate 0 or 100 in every row); "" when checked
 
 
 class LLMCall(TypedDict):

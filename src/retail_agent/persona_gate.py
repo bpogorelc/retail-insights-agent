@@ -196,7 +196,8 @@ def behaviour_checks(persona_text: str, llm, *, judge_model: str | None = None) 
             format_rules=prompts.REPORT_FORMAT_RULES if fx["report"] else "",
         )
         try:
-            out = llm.generate(prompts.ANSWER_USER.format(question=fx["question"], results=fx["results"]),
+            out = llm.generate(prompts.ANSWER_USER.format(question=fx["question"], standalone=fx["question"],
+                                                           results=fx["results"]),
                                system=system).text
         except Exception as exc:  # noqa: BLE001
             r.fail(f"[{fx['name']}] model call failed: {exc}")

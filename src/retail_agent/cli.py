@@ -139,10 +139,11 @@ class ChatSession:
 
     def cmd_user(self, args: list[str]) -> None:
         users = load_users(self.settings)
-        if not args or args[0] not in users:
+        uid = args[0].lower() if args else ""
+        if uid not in users:
             console.print(f"Known users: {', '.join(users)}")
             return
-        self.user = users[args[0]]
+        self.user = users[uid]
         self.examples = example_questions(self.user)
         # Never carry one user's conversation into another user's session.
         self.thread_id = self._new_thread()
@@ -486,6 +487,7 @@ def main(argv: list[str] | None = None) -> int:
             pass
 
     users = load_users(settings)
+    args.user = args.user.lower()
     if args.user not in users:
         console.print(f"[red]Unknown user '{args.user}'.[/] Known: {', '.join(users)}")
         return 2

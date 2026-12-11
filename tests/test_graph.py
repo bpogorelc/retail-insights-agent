@@ -316,7 +316,8 @@ def test_planner_and_answer_rules_for_missing_data_and_value_lists():
 
 def test_suggestion_reaches_the_planner_only_when_the_message_accepts_it():
     from retail_agent.agent.graph import _accepts_suggestion, _format_history
-    for msg in ("yes", "ok", "Fine", "sure, go ahead", "answer your suggested follow-up question"):
+    for msg in ("yes", "ok", "Fine", "sure, go ahead", "answer your suggested follow-up question",
+                "answer it", "Answer that", "do that", "show me that", "go on"):
         assert _accepts_suggestion(msg), msg
     for msg in ("Now just for Levi's.", "no, the median", "And for this year so far?", "no, in Spain"):
         assert not _accepts_suggestion(msg), msg
@@ -324,3 +325,101 @@ def test_suggestion_reaches_the_planner_only_when_the_message_accepts_it():
                {"role": "assistant", "content": "Up 5%.\n\nWould you like revenue by category?"}]
     assert "by category" in _format_history(history, "yes")
     assert "by category" not in _format_history(history, "Now just for Levi's.")
+
+
+def test_new_report_requests_are_told_apart_from_managing_saved_reports():
+    from retail_agent.agent.graph import wants_new_report
+    for msg in ("create a report for Q1 including insights and actions items for Q2",
+                "Create a report on last quarter's performance with action items for next quarter.",
+                "make me a report on Levi's returns", "Write a report about churn and save it"):
+        assert wants_new_report(msg), msg
+    for msg in ("save that as a report", "show my reports", "open report 4",
+                "delete all reports mentioning Levi's", "delete the reports we made in this conversation",
+                "what was revenue last month?"):
+        assert not wants_new_report(msg), msg
+
+
+def test_new_report_read_as_report_action_is_planned_again_as_a_report():
+    from retail_agent.agent.models import ReportRequest
+    mistaken = Plan(intent="report_action", standalone_question="q", report=ReportRequest(action="save"))
+    g, llm, wh = make([mistaken, analysis_plan("SELECT revenue"), "## Executive summary"], {"revenue": REVENUE})
+    out = run(g, "create a report for Q1 including insights and actions items for Q2")
+    assert out["plan"]["response_format"] == "report" and out["queries"][0]["status"] == "ok"
+    assert [c["node"] for c in out["llm_calls"]] == ["plan", "plan", "answer"]
+    assert "NEW report" in llm.calls[1]["prompt"]
+    assert llm.calls[-1]["model"] == get_settings().llm.reasoning_model
+
+
+def test_report_request_planned_as_plain_answer_is_written_as_a_report():
+    g, llm, wh = make([analysis_plan("SELECT revenue"), "## Executive summary"], {"revenue": REVENUE})
+    out = run(g, "Create a report on last quarter's performance with action items for next quarter.")
+    assert out["plan"]["response_format"] == "report"
+
+
+def test_rate_that_is_zero_in_every_row_goes_to_repair_once():
+    from retail_agent.agent.graph import suspect_rates
+    zero = pd.DataFrame({"month": ["2026-10", "2026-11"], "churn_rate_pct": [0.0, 0.0]})
+    fixed = pd.DataFrame({"month": ["2026-10", "2026-11"], "churn_rate_pct": [5.7, 5.5]})
+    assert suspect_rates(zero) and not suspect_rates(fixed)
+    assert not suspect_rates(pd.DataFrame({"brand": ["A"], "revenue": [0.0]}))      # not a rate
+    assert suspect_rates(pd.DataFrame({"share_pct": [100.0]}))
+    g, llm, wh = make([analysis_plan("SELECT churn_bad"), Repair(fixes=[QueryFix(index=0, sql="SELECT churn_ok")]),
+                       "Churn was 5.5%."], {"churn_bad": zero, "churn_ok": fixed})
+    out = run(g, "churn last month?")
+    q = out["queries"][0]
+    assert q["status"] == "ok" and q["attempts"] == 2 and not q.get("suspect")
+    assert "0 in every row" in llm.calls[1]["prompt"]
+
+
+def test_genuine_zero_rate_is_kept_after_one_check():
+    zero = pd.DataFrame({"brand": ["A"], "return_rate_pct": [0.0]})
+    g, llm, wh = make([analysis_plan("SELECT r"), Repair(fixes=[QueryFix(index=0, sql="SELECT r", accept_empty=True)]),
+                       "No returns."], {"SELECT r": zero})
+    out = run(g, "return rate for A?")
+    assert out["queries"][0]["status"] == "ok" and out["answer"] == "No returns."
+    assert [c["node"] for c in out["llm_calls"]] == ["plan", "repair", "answer"]
+
+
+def test_answer_sees_the_question_as_understood_and_owns_earlier_figures():
+    from retail_agent.agent import prompts
+    assert "your own, never the user's" in prompts.ANSWER_SYSTEM
+    assert "assistant's own" in prompts.PLANNER_SYSTEM
+    plan = analysis_plan("SELECT revenue")
+    plan.standalone_question = "Check the assistant's earlier figure of 6.7%"
+    g, llm, wh = make([plan, "Corrected."], {"revenue": REVENUE})
+    run(g, "how can 6.7% be possible?")
+    assert "As understood in context: Check the assistant's earlier figure of 6.7%" in llm.calls[-1]["prompt"]
+
+
+def test_rate_still_impossible_after_repairs_is_flagged_to_the_answer():
+    zero = pd.DataFrame({"month": ["2026-10", "2026-11"], "churn_rate_pct": [100.0, 100.0]})
+    rounds = get_settings().max_sql_attempts - 1
+    script = [analysis_plan("SELECT c0")]
+    script += [Repair(fixes=[QueryFix(index=0, sql=f"SELECT c{i + 1}")]) for i in range(rounds)]
+    g, llm, wh = make(script + ["Could not calculate."], {"SELECT c": zero})
+    out = run(g, "churn?")
+    assert out["queries"][0]["suspect"]
+    assert "failed a plausibility check" in llm.calls[-1]["prompt"]
+
+
+def test_follow_up_without_a_topic_retrieves_with_the_previous_question():
+    class Golden:
+        def __init__(self):
+            self.queries = []
+            self.trios = []
+
+        def search(self, q, k=2):
+            self.queries.append(q)
+            return []
+
+    from retail_agent.agent import graph as gmod
+    golden = Golden()
+    llm, wh = FakeLLM([Plan(intent="smalltalk", standalone_question="q", reply="hi")]), FakeWarehouse({})
+    deps = gmod.AgentDeps(llm=llm, warehouse=wh, settings=get_settings(), schema_text="(schema)", users=load_users(),
+                          firewall=SQLFirewall(SCHEMA, get_settings()), golden=golden)
+    g = build_graph(deps, checkpointer=MemorySaver())
+    state = new_turn_input("ceo", "you told me it was 6.7% before, how is that possible?")
+    state["history"] = [{"role": "user", "content": "churn rate for Levi's over 10 years"},
+                        {"role": "assistant", "content": "6.7%."}]
+    g.invoke(state, {"configurable": {"thread_id": "t9"}})
+    assert golden.queries[-1].startswith("churn rate for Levi's over 10 years")
