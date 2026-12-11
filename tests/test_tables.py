@@ -114,3 +114,10 @@ def test_warehouse_integers_are_numbers_in_rows_and_tables():
     out = run(g, "customers by source?")
     assert out["queries"][0]["rows"][0] == ["Search", 2990]
     assert "| Search | 2,990 |" in out["answer"]
+
+
+def test_numbers_inside_text_values_are_supported():
+    from retail_agent.agent.faithfulness import results_text, unsupported_figures
+    q = {"status": "ok", "columns": ["name", "revenue"], "rows": [["AIR JORDAN SHORTS 465071-100", 4515.0]]}
+    assert unsupported_figures("AIR JORDAN SHORTS 465071-100 made $4,515.00.", results_text([q])) == []
+    assert unsupported_figures("It made $9,999.", results_text([q])) == ["$9,999"]

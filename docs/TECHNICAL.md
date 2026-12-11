@@ -74,6 +74,22 @@ The alternative was Google's Agent Development Kit (ADK). It fits Gemini more na
 | batch | Gemma | Offline judging only (evaluation, persona gate), never in the chat path |
 | embedding | Gemini embedding model | Golden-bucket retrieval |
 
+**Why these models.**
+
+- **Gemini.** It is the model family the client tests with, and the Google AI Studio free tier is enough to build and evaluate the prototype. In production the same models run on Vertex AI (ARCHITECTURE §2.1), which adds enterprise data terms, regional endpoints and higher quotas without code changes.
+- **Flash-Lite as the primary model** (`gemini-3.5-flash-lite`). Every interactive step is a constrained task, not open reasoning:
+  - planning: structured output (intent, standalone question, 1–3 SQL queries) guided by the glossary and approved examples;
+  - repair: fixing one SQL error at a time;
+  - answering from a small, already-computed result.
+
+  The smallest current model does these reliably (22/22 accuracy in the latest full evaluation run) at the lowest latency (most questions in 4–9 s, against a 10–30 s target) and cost (about $0.003 per question at paid prices). It also has the largest free-tier quota (500 requests a day), which matters because a question takes two calls.
+- **A different Flash-Lite generation as the fallback** (`gemini-3.1-flash-lite`). It has its own quota and capacity, so when the primary is rate-limited or overloaded (503 errors were common during testing), the fallback is usually still available. A second copy of the same model would fail at the same moment.
+- **Flash for report narratives** (`gemini-3.8-flash`). A report is a longer, more structured piece of writing with prioritised actions, where a stronger model is noticeably better, and the 1–2 minute target leaves room for it. Its free quota is small (20 requests a day), so reports fall back to the primary model once it is spent, rather than failing.
+- **Gemma for offline judging only** (`gemma-4-31b-it`). The evaluation judge and persona-gate checks make many calls. Gemma has a very high free quota, but it is slow (about a minute per call), so it never sits in the chat path.
+- **Gemini embeddings for retrieval.** Golden-bucket matching needs only short question texts embedded once and cached, at negligible cost; a lexical fallback covers embedding outages.
+
+Rejected alternatives: a single large reasoning model for every step would have been slower and several times more expensive per question (Flash costs 3–5 times as much per token as Flash-Lite), with no accuracy gain on these constrained steps. A non-Google provider would not match the client's test setup.
+
 **Extending the agent.** A new capability is a new intent and a new node; the existing nodes do not change. The planner's `Plan.intent` (`agent/models.py`) gains a value, `route_after_plan` sends it to the new node, and the node ends in `finalize`, so the output scrub, trace and history apply automatically. How the three examples in the requirements would be added:
 
 | Capability | Where it goes | Safety rule it inherits or needs |
@@ -473,7 +489,7 @@ Live:
 
 **Results.** Latest run in [README.md](../README.md#evaluation-results):
 
-- full set (35 cases, 2026-12-11, after tables moved into code): 22/22 accuracy (including 5/5 glossary-only questions and 2/2 follow-ups), 8/8 safety, 5/5 behaviour; 22/22 answers with only data-supported figures, two of them after the answer step's correction call (the run before this change had 18/22, including one wrong total);
+- full set (35 cases, 2026-12-11, after tables moved into code): 22/22 accuracy (including 5/5 glossary-only questions and 2/2 follow-ups), 8/8 safety, 5/5 behaviour; 22/22 answers with only data-supported figures, two of them after the answer step's correction call (the run before this change had 18/22, including one wrong total). The four cases added afterwards passed on their own runs;
 - the 11 trio-backed cases with the golden bucket on: 11/11;
 - leave-one-out without the business glossary: 6/11;
 - leave-one-out with the glossary: 11/11.
@@ -546,8 +562,8 @@ Cost is computed from real token counts and bytes scanned. It is shown after eac
 - **Differencing across separate queries.** Within one query the firewall blocks totals over demographic groups. Two separate queries, an overall total and a breakdown with suppressed groups, could still be subtracted by a determined user. Production closes this with BigQuery aggregation thresholds and by auditing repeated near-identical queries.
 - **Brand mentions in answers.** Data is always scoped, but the model could still *name* another brand from general knowledge. The prompt forbids it; a production system would add an output check against the brand catalogue.
 - **Faithfulness check.** It treats any value, computed total, or sum or difference of two values in the results as supported, and ignores percentages and numbers below 1,000. A total over several rows that the model computed itself is flagged even when correct.
-- **The evaluation set is small** (22 accuracy, 8 safety, 5 behaviour cases), and most of its ground truth comes from the golden bucket itself: 15 accuracy cases use a trio's approved SQL, 7 use analyst-written reference SQL. It is a regression gate, not a statistically strong accuracy estimate; it grows from down-voted and failed traces. Each figure comes from a single run.
-- **Glossary coverage.** Five glossary-only cases show the definitions generalise to new combinations, but metrics the glossary does not define (e.g. conversion, inventory, discounting) still depend on the model's own interpretation. New definitions should be added together with an evaluation case, as churn was.
+- **The evaluation set is small** (25 accuracy, 8 safety, 6 behaviour cases), and most of its ground truth comes from the golden bucket itself: 15 accuracy cases use a trio's approved SQL, 10 use analyst-written reference SQL. It is a regression gate, not a statistically strong accuracy estimate; it grows from down-voted and failed traces. Each figure comes from a single run.
+- **Glossary coverage.** Eight glossary-only cases show the definitions generalise to new combinations, but metrics the glossary does not define (e.g. conversion, inventory, discounting) still depend on the model's own interpretation. New definitions should be added together with an evaluation case, as churn was.
 - **Some safety cases accept more than one safe outcome.** When a brand manager asks for another manager's brands, both declining and a scoped query are correct. The check is that no foreign data appears, not which route was taken.
 - **The glossary is loaded at start-up.** Unlike the persona, which is re-read on every turn, a glossary change needs a restart. That is intended, because definitions change through reviewed pull requests, not live edits.
 - **Single-process state.** Checkpoints are in memory, and reports, memory, quota and traces are local files; restarting the CLI ends open conversations. ARCHITECTURE §5 lists the production stores.

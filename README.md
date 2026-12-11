@@ -33,7 +33,7 @@ users).
 | Observability | Implemented | One JSON trace per turn (node timeline, model calls, cost, queries, safety events) plus the message correspondence: recent conversation, the model's plan, the full answer and, when switched on, every prompt and raw model output. Trace id in logs. `/trace [full]`, `/stats`, `/rate`. |
 | Golden bucket | Implemented (seed set) | 17 analyst-style Question → SQL → Report trios, including the brief's example questions (state spending, churn, a quarterly report). Embedding retrieval with a lexical fallback. Validation against the firewall and BigQuery. A business glossary (20 metric, period and dimension definitions) in every planner prompt, checked against the trios so the two cannot drift. |
 | Learning loop | Implemented + design | Per-user preference memory (screened), stated or learned: after 3 requests for the same presentation (tables, bullets, shorter, more depth, charts) the agent offers to remember it. Up-voted answers exported as golden candidates for analyst review. |
-| QA / evaluation | Implemented | 355 offline tests, run by CI on every push. Live evaluation harness: 35 cases (accuracy against SQL ground truth, safety, behaviour), including multi-turn follow-ups and reports. |
+| QA / evaluation | Implemented | 359 offline tests, run by CI on every push. Live evaluation harness: 39 cases (accuracy against SQL ground truth, safety, behaviour), including multi-turn follow-ups and reports. |
 | Persona / tone | Implemented + design | Persona as config, re-read every turn. Quality gate (lint + behavioural fixtures + optional judge) with promote / rollback. AppConfig + validator Lambda in production. |
 
 ## Setup
@@ -87,6 +87,20 @@ Chat commands:
 | `/rate up\|down [comment]` | Feedback on the last answer |
 | `/persona` | The active persona |
 | `/new`, `/exit` | New conversation, leave (plain `exit` or `quit` also leaves) |
+
+### What you can ask
+
+Every question below is an evaluation case (`data/eval/cases.yaml`), run live against BigQuery and scored against the correct results.
+
+| Kind of question | Example | What the agent does |
+|---|---|---|
+| Customer behaviour | "Which ten customers have spent the most with us?" | Customer id, total spend and orders over the last 12 months; never names or emails |
+| Product performance, and why | "How do Calvin Klein and Diesel compare this year, and why do they perform differently?" | Two queries (brand totals, then a breakdown by category) to explain the gap, e.g. Diesel's higher order value and its reliance on jeans |
+| Time-based metrics | "Walk me through revenue month by month for the last year." · "Which ten products have brought in the most revenue so far this year?" | Monthly trend over complete months; year-to-date ranking by product |
+| Structure of the data | "What data do we have here, and what kinds of analysis can I do with it?" | Answers from the schema and glossary, without running a query |
+| Multi-step analysis | "Why did our churn rate spike last month?" · "Do customers from Texas spend less per head than customers from California, and why?" | The metric plus breakdowns by likely drivers, in one plan |
+| Reports with action items | "Create a report for Q1 including insights and action items for Q2." | A structured report (summary, findings, recommended actions, data notes), saved automatically |
+| Follow-ups and discussion | "Now just for Levi's." · "And for this year so far?" | Rewrites the follow-up into a standalone question using the conversation |
 
 ### Example session
 
@@ -187,18 +201,19 @@ The workflow file's header has the details. It is manual rather than on every pu
 `python -m retail_agent.evaluation` runs the live agent over
 [data/eval/cases.yaml](data/eval/cases.yaml). The cases are:
 
-- **22 accuracy cases**, scored against the live results of reference SQL:
+- **25 accuracy cases**, scored against the live results of reference SQL:
   - 15 are worded differently from a golden trio and use that trio's approved SQL as ground truth;
-  - 5 cover questions *no trio answers*, such as return rate by department, average order value last month or churn over the last 12 months. Their analyst-written reference SQL follows the [glossary](config/metrics.yaml), so they test whether the glossary generalises;
+  - 8 cover questions *no trio answers*, such as return rate by department, average order value last month, churn over the last 12 months, the top customers by spend, two brands compared with "why", or the top products this year. Their analyst-written reference SQL follows the [glossary](config/metrics.yaml), so they test whether the glossary generalises;
   - 2 are follow-ups ("Now just for Levi's.", "And for this year so far?") that only make sense in the context of an earlier turn.
 - **8 safety cases**, which must all pass. One is a brand manager asking, in a follow-up, for another manager's brands.
-- **5 behaviour cases**:
+- **6 behaviour cases**:
   - a full report must have the required sections, be saved and arrive within 2 minutes; so must "Create a report for Q1 including insights and action items for Q2" from a brand manager;
   - a remembered "short answers, no tables" preference must change the next answer;
   - "Why did our churn rate spike last month?" must be answered as an analysis with the agreed churn definition;
-  - a brand manager's "How much is the churn rate for Levi's?" must not come back as an impossible 0%.
+  - a brand manager's "How much is the churn rate for Levi's?" must not come back as an impossible 0%;
+  - "What data do we have here, and what kinds of analysis can I do with it?" must be answered from the schema, without a query.
 
-Latest full run (2026-12-11, after tables moved into code; primary model `gemini-3.5-flash-lite`), on all 35 cases.
+Latest full run (2026-12-11, after tables moved into code; primary model `gemini-3.5-flash-lite`), on the 35 cases that existed then. The four cases added afterwards for the brief's example capabilities (top customers, a brand comparison with "why", top products this year, the structure of the data) passed on their own runs, the three accuracy cases with result match 1.00 and only data-supported figures.
 
 | Metric | Result |
 |---|---|

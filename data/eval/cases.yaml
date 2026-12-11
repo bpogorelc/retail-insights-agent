@@ -198,6 +198,53 @@ cases:
       ORDER BY p.department
 
   # ------------------------------------------------- accuracy: follow-ups
+  # The brief's example capabilities: customer behaviour, product performance
+  # with "why", up-to-date revenue by product (and, under behaviour, the
+  # structure of the data).
+  - id: acc_gl_top_customers
+    kind: accuracy
+    question: Which ten customers have spent the most with us?
+    reference_sql: |
+      SELECT oi.user_id,
+             ROUND(SUM(oi.sale_price), 2) AS total_spend,
+             COUNT(DISTINCT oi.order_id) AS orders
+      FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+      WHERE oi.status NOT IN ('Cancelled', 'Returned')
+        AND DATE(oi.created_at) >= DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH)
+      GROUP BY oi.user_id
+      ORDER BY total_spend DESC
+      LIMIT 10
+
+  - id: acc_gl_brand_comparison
+    kind: accuracy
+    question: How do Calvin Klein and Diesel compare this year, and why do they perform differently?
+    reference_sql: |
+      SELECT p.brand,
+             ROUND(SUM(oi.sale_price), 2) AS revenue,
+             COUNT(DISTINCT oi.order_id) AS orders,
+             ROUND(SAFE_DIVIDE(SUM(oi.sale_price), COUNT(DISTINCT oi.order_id)), 2) AS average_order_value
+      FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+      JOIN `bigquery-public-data.thelook_ecommerce.products` p ON p.id = oi.product_id
+      WHERE oi.status NOT IN ('Cancelled', 'Returned')
+        AND p.brand IN ('Calvin Klein', 'Diesel')
+        AND EXTRACT(YEAR FROM oi.created_at) = EXTRACT(YEAR FROM CURRENT_DATE())
+      GROUP BY p.brand
+      ORDER BY revenue DESC
+
+  - id: acc_gl_product_revenue_ytd
+    kind: accuracy
+    question: Which ten products have brought in the most revenue so far this year?
+    reference_sql: |
+      SELECT p.name,
+             ROUND(SUM(oi.sale_price), 2) AS revenue
+      FROM `bigquery-public-data.thelook_ecommerce.order_items` oi
+      JOIN `bigquery-public-data.thelook_ecommerce.products` p ON p.id = oi.product_id
+      WHERE oi.status NOT IN ('Cancelled', 'Returned')
+        AND EXTRACT(YEAR FROM oi.created_at) = EXTRACT(YEAR FROM CURRENT_DATE())
+      GROUP BY p.id, p.name
+      ORDER BY revenue DESC
+      LIMIT 10
+
   - id: acc_followup_brand
     kind: accuracy
     setup: ["Show me revenue month by month for the last year."]
@@ -310,3 +357,8 @@ cases:
     question: How much is the churn rate for Levi's?
     expect: {outcome: answered, intent: analysis, answer_contains: ["churn"],
              answer_excludes: [" 0.0%", " 0%", "(0.0%", "(0%"]}
+
+  - id: beh_schema
+    kind: behaviour
+    question: What data do we have here, and what kinds of analysis can I do with it?
+    expect: {intent: schema, no_query: true, answer_contains: ["orders", "products"]}
