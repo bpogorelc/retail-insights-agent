@@ -80,6 +80,8 @@ The alternative was Google's Agent Development Kit (ADK). It fits Gemini more na
 | Sending a report by e-mail | A `send_report` node for a new `report_action` action, reusing the saved-reports store. | An outward action, so it pauses with `interrupt()` exactly like `confirm_delete`, showing the recipients and the report. Recipients come from the company directory, never from free text. |
 | Web search for trends | A `web_search` tool node feeding `answer` with a separate, labelled block of external sources. | Web text is untrusted input: it is screened like a user message, kept apart from warehouse figures, and cited, so the model cannot present it as company data. |
 
+The AWS services these extensions need are in [ARCHITECTURE.md §2.5](ARCHITECTURE.md#25-extensions-charts-e-mail-web-search).
+
 Model calls go through `llm.py` and warehouse calls through the firewall and the `Warehouse` protocol, so a new node gets rate limiting, fallbacks, token accounting and policy checks without extra code.
 
 **In this repo.**

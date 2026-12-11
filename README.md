@@ -17,7 +17,7 @@ users).
 
 | Document | Contents |
 |---|---|
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Production design on AWS (diagram, components, request flow, quality loop, prototype vs production) |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Production design on AWS (diagram, components, request flow, where data is stored and how it is handled, extensions for charts, e-mail and web search, quality loop, prototype vs production) |
 | [docs/TECHNICAL.md](docs/TECHNICAL.md) | Requirement by requirement: design, code, verification, production mapping, known limitations |
 | [config/metrics.yaml](config/metrics.yaml) | Business glossary: approved metric, period and dimension definitions |
 | [docs/requirements-clarifications.md](docs/requirements-clarifications.md) | Decisions confirmed before implementation |

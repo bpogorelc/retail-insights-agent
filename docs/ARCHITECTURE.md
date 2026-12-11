@@ -138,6 +138,57 @@ flowchart LR
 4. Only the exact phrase `delete N` deletes those ids, inside a transaction that also writes the audit row. Anything else cancels.
 5. The model never holds a delete capability.
 
+### 2.4 Where data is stored and how it is handled
+
+Company data stays in BigQuery and is never copied to AWS. Only query results
+that passed the result guard leave the warehouse, and they are kept only as
+long as the table below says. All AWS stores are encrypted with KMS keys and
+reached through VPC endpoints.
+
+| Data | Stored in | Customer personal data? | Kept for | Who can read it |
+|---|---|---|---|---|
+| Orders, order items, products, customers (source data) | BigQuery (GCP). Not copied. | Yes, in the source tables. The agent reads only authorized views without names, emails, addresses or coordinates; policy tags block those columns. | Owned by the data platform, not by this system | The agent's service account, read-only, row-filtered to the caller's brands |
+| Query results | Memory of the agent task during the turn, then in the conversation checkpoint | No. Personal columns removed, groups under 5 customers suppressed, personal-looking strings masked before the model sees them | The turn, then as long as the checkpoint | The agent; the model receives them in the prompt |
+| Prompts and model responses | Sent to Gemini on Vertex AI over HTTPS | No (only guarded results and scrubbed text) | Not used for training (Vertex AI enterprise terms) | Not stored by this system beyond the trace fields below |
+| Conversations (messages, plan, guarded results) | Aurora PostgreSQL, LangGraph checkpoint tables | No | 30 days after the last message, then purged by a scheduled job | The user's own session only |
+| Saved reports (title, question, text, SQL) | Aurora PostgreSQL, `reports` | No | Until the author deletes them (hard delete). Backups keep them up to 7 days unless crypto-shredding is used (§3). | The author only (`WHERE author_id = :caller`) |
+| Deletion audit | Aurora PostgreSQL, `deletion_audit` | No: user id, report ids, count and time; no report content | As long as audit records are kept by policy (e.g. 1 year) | Administrators |
+| User preferences ("memory") | DynamoDB, one item per user | No. Screened on save and capped in number | Until the user removes them (`/forget`) or leaves the company | That user's turns only |
+| Brand access table | DynamoDB, filled from identity-provider groups | User ids and brands only | While the user is active | The agent (read); identity administrators (write) |
+| Traces and ratings (question, scrubbed answer preview, SQL, columns, row counts, timings, model calls, cost, safety events) | CloudWatch / X-Ray for operations; S3 (Parquet) for analysis via Athena | No: scrubbed before writing; no result rows | 30 days in CloudWatch; 13 months in S3 (lifecycle rule), enough for year-on-year quality comparisons | Operations and analytics team (IAM roles) |
+| Golden bucket and glossary | Git (review by pull request), published to S3; embeddings in pgvector (Aurora) | No. Every trio passes the SQL firewall in CI. | Versioned in Git | Agent (read); analysts (write, by pull request) |
+| Persona | AWS AppConfig, every version kept | No | All versions | Agent (read); persona editor (write, through the quality gate) |
+| Evaluation results | S3 | No | 13 months | Engineering |
+| Model credentials | Secrets Manager. GCP access has no stored key (workload identity federation). | No | Rotated | The agent's task role |
+| Chart images (extension, §2.5) | S3, `charts/` prefix | No: rendered only from guarded results | 30 days (lifecycle rule) | The requesting user, through pre-signed links that expire in 15 minutes |
+
+### 2.5 Extensions: charts, e-mail, web search
+
+A new capability is a new node in the agent graph (TECHNICAL §1). It inherits
+the firewall, the result guard, the output scrub, the budget and tracing,
+because those sit around every node. The three examples in the requirements
+need these services:
+
+```mermaid
+flowchart LR
+    AG[Agent service<br/>ECS Fargate] -- guarded rows --> CH[chart node<br/>renders PNG in the task]
+    CH --> S3C[(S3 charts/<br/>pre-signed links)]
+    AG -- confirmed send --> SES[Amazon SES<br/>company domain only]
+    SES --> MAIL[Recipients from the<br/>company directory]
+    AG -- NAT + allow-list --> WS[Web search API]
+    WS -- untrusted text --> AG
+```
+
+| Capability | Services | How it works | Safety and cost rules |
+|---|---|---|---|
+| Charts | Rendering library in the agent container (e.g. Vega-Lite / Matplotlib); S3 for the images | The planner (or a saved preference) asks for a chart; code draws it from the guarded result rows, stores the PNG in S3 and returns a pre-signed link over the WebSocket. No extra model call. | A chart can only show rows that already passed the result guard. Images expire with the S3 lifecycle rule. |
+| Sending a report by e-mail | Amazon SES (verified company domain); the directory (Cognito / identity provider) for recipients; the `reports` table | A `send_report` node takes a saved report, resolves the recipients, then pauses with `interrupt()` showing recipients and report, like the delete confirmation. Only an explicit confirmation sends it, and the node writes a `send_audit` row (sender, recipients, report id, time). | Recipients come from the company directory, never from free text, and only inside the company domain. The report text is the already scrubbed version. A recipient sees only what the sender saw, so a brand manager cannot e-mail another brand's figures. |
+| Web search for trends | A web search API (e.g. Google Programmable Search or Bing Web Search) behind NAT; its key in Secrets Manager | A `web_search` node runs when the planner asks for external context. It returns titles, snippets and links, which the answer step receives as a separate, labelled block and cites. | Web text is untrusted: screened like a user message, never mixed with warehouse figures, never able to call tools. Company data is never sent in a search query (the query is checked for figures and customer attributes). The search API host is added to the egress allow-list; searches count toward the per-question budget. |
+
+Each extension is switched on per environment in configuration, has its own
+evaluation cases (e.g. "a chart never shows a suppressed group", "e-mail never
+goes outside the domain") and its own trace fields.
+
 ## 3. Non-functional design
 
 ### Latency
@@ -147,7 +198,7 @@ flowchart LR
 | Model calls (plan + answer) | 2 × 2–6 s |
 | BigQuery dry run + execution | 1–3 s per query |
 | **Simple question, total** | **4–9 s** measured for most questions; 20–35 s with a repair round or a free-tier quota wait (10–30 s target) |
-| Report | one longer answer call, on the reasoning model when its quota allows (1–2 min target); 82 s measured, including a 504 retry |
+| Report | one longer answer call, on the reasoning model when its quota allows (1–2 min target); 7–56 s in the latest evaluation run; 82 s in an earlier run that included a 504 retry |
 
 Measures that keep it there:
 
@@ -178,7 +229,7 @@ That is more than two orders of magnitude under the $1 ceiling. The ceiling is s
 ### Security
 
 - Least-privilege task role; private subnets with VPC endpoints for AWS services.
-- Egress to Google APIs only, via NAT with a domain allow-list (Network Firewall).
+- Egress only to allow-listed domains, via NAT and Network Firewall: Google APIs today; the web search API when that extension is on (§2.5). E-mail goes through the SES SMTP interface over a VPC endpoint, not the internet.
 - KMS encryption everywhere.
 - CloudTrail for the control plane; `deletion_audit` for report deletions.
 
